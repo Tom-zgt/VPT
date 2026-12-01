@@ -93,12 +93,13 @@ pip install -U "transformers>=4.49.0,<5.0.0" "accelerate>=0.34.0" \
 To run inference you need the base Wan model plus our trained VPT LoRA:
 
 - **Base model**: `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` (HuggingFace repo id or a local dir).
-- **VPT LoRA (ours)**: the trained `pytorch_lora_weights.safetensors`.
+- **VPT LoRA (ours)**: `pytorch_lora_weights.safetensors` (final step-2000 model), plus optional `pytorch_lora_weights_step1600.safetensors` (intermediate step-1600 checkpoint for Cross-step Auto-Guidance).
 
 
-| Model    | Backbone        | Download             |
-| -------- | --------------- | -------------------- |
-| VPT LoRA | Wan2.1-T2V-1.3B | **[Link](https://huggingface.co/zhengzhou/VPT/blob/main/pytorch_lora_weights.safetensors)** |
+| Model                               | Backbone        | Download             |
+| ----------------------------------- | --------------- | -------------------- |
+| VPT LoRA (step 2000, final)         | Wan2.1-T2V-1.3B | **[Link](https://huggingface.co/zhengzhou/VPT/blob/main/pytorch_lora_weights.safetensors)** |
+| VPT LoRA (step 1600, auto-guidance) | Wan2.1-T2V-1.3B | **[Link](https://huggingface.co/zhengzhou/VPT/blob/main/pytorch_lora_weights_step1600.safetensors)** |
 
 
 
