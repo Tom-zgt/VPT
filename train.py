@@ -67,6 +67,7 @@ def main():
             vae_dtype=args.vae_dtype,
             revision=args.revision,
             cache_dir=args.cache_dir,
+            multi_timestep_mode=args.multi_timestep_mode,
         )
         if args.model_name == ModelType.WAN.value and args.training_type in (
             TrainingType.LORA.value,
@@ -77,6 +78,9 @@ def main():
                 validation_flow_guidance_scale=args.validation_flow_guidance_scale,
                 validation_seg_guidance_scale=args.validation_seg_guidance_scale,
                 validation_enable_inner_guidance=args.validation_enable_inner_guidance,
+                autoguidance_weight=args.autoguidance_weight,
+                autoguidance_bad_lora_path=args.autoguidance_bad_lora_path,
+                aux_dropout_prob=args.aux_dropout_prob,
             )
         model_specification = model_specification_cls(**spec_kwargs)
 

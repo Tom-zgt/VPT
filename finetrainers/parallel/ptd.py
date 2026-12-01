@@ -370,6 +370,7 @@ class PTDCheckpointer(BaseCheckpointer):
 
         # For step 0, optimizers/schedulers are not available as they are created during training after first step
         states = {"model": self.states["model"]} if step == 0 else self.states
+        states = self._without_unresumable_dataloader(states, checkpoint_dir)
 
         # See bug: https://github.com/pytorch/pytorch/pull/138575
         original_stateful_states = {
@@ -384,6 +385,24 @@ class PTDCheckpointer(BaseCheckpointer):
         states.update(original_stateful_states)
 
         return True
+
+    def _without_unresumable_dataloader(self, states: Dict[str, Any], checkpoint_dir: pathlib.Path) -> Dict[str, Any]:
+        """Drop the dataloader entry when the checkpoint has no state for every rank."""
+        if "dataloader" not in states:
+            return states
+
+        prefix = "dataloader.dp_rank_"
+        saved = torch.distributed.checkpoint.FileSystemReader(checkpoint_dir.as_posix()).read_metadata()
+        num_saved = sum(1 for k in saved.state_dict_metadata if k.startswith(prefix))
+        if num_saved == 0 or num_saved >= torch.distributed.get_world_size():
+            return states
+
+        logger.warning(
+            f"Checkpoint has dataloader state for {num_saved} dp ranks but this job has "
+            f"{torch.distributed.get_world_size()}. Resuming model/optimizer/scheduler/step "
+            "and restarting the data stream from the beginning of the shuffle."
+        )
+        return {k: v for k, v in states.items() if k != "dataloader"}
 
     def _should_checkpoint(self, step: int, force: bool) -> bool:
         if not self.enable:

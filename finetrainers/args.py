@@ -381,6 +381,8 @@ class BaseArgs:
     validation_flow_guidance_scale: float = 0.8
     validation_seg_guidance_scale: float = 0.8
     validation_enable_inner_guidance: bool = True
+    autoguidance_weight: float = 1.0
+    autoguidance_bad_lora_path: Optional[str] = None
     revision: Optional[str] = None
     variant: Optional[str] = None
     cache_dir: Optional[str] = None
@@ -400,7 +402,19 @@ class BaseArgs:
     layerwise_upcasting_modules: List[str] = []
     layerwise_upcasting_storage_dtype: torch.dtype = torch.float8_e4m3fn
     # fmt: off
-    layerwise_upcasting_skip_modules_pattern: List[str] = ["patch_embed", "pos_embed", "x_embedder", "context_embedder", "time_embed", "^proj_in$", "^proj_out$", "norm"]
+    layerwise_upcasting_skip_modules_pattern: List[str] = [
+        "patch_embed",
+        "pos_embed",
+        "x_embedder",
+        "context_embedder",
+        "time_embed",
+        "^proj_in$",
+        "^proj_out$",
+        "^cond_proj$",
+        "^time_proj$",
+        "scale_shift_table",
+        "norm",
+    ]
     # fmt: on
 
     # Dataset arguments
@@ -427,9 +441,15 @@ class BaseArgs:
     flow_logit_mean: float = 0.0
     flow_logit_std: float = 1.0
     flow_mode_scale: float = 1.29
+    multi_timestep_mode: str = "none"
+    modality_timestamps: str = "shared"
+    aux_loss_schedule: str = "cosine_decay"
+    aux_loss_weight: float = 0.2
+    aux_dropout_prob: float = 0.0
 
     # Training arguments
     training_type: str = None
+    eval_only: bool = False
     seed: int = 42
     batch_size: int = 1
     train_steps: int = 1000
@@ -517,6 +537,8 @@ class BaseArgs:
             "validation_flow_guidance_scale": self.validation_flow_guidance_scale,
             "validation_seg_guidance_scale": self.validation_seg_guidance_scale,
             "validation_enable_inner_guidance": self.validation_enable_inner_guidance,
+            "autoguidance_weight": self.autoguidance_weight,
+            "autoguidance_bad_lora_path": self.autoguidance_bad_lora_path,
             "revision": self.revision,
             "variant": self.variant,
             "cache_dir": self.cache_dir,
@@ -566,10 +588,16 @@ class BaseArgs:
             "flow_logit_mean": self.flow_logit_mean,
             "flow_logit_std": self.flow_logit_std,
             "flow_mode_scale": self.flow_mode_scale,
+            "multi_timestep_mode": self.multi_timestep_mode,
+            "modality_timestamps": self.modality_timestamps,
+            "aux_loss_schedule": self.aux_loss_schedule,
+            "aux_loss_weight": self.aux_loss_weight,
+            "aux_dropout_prob": self.aux_dropout_prob,
         }
 
         training_arguments = {
             "training_type": self.training_type,
+            "eval_only": self.eval_only,
             "seed": self.seed,
             "batch_size": self.batch_size,
             "train_steps": self.train_steps,
@@ -771,6 +799,21 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         default=True,
         help="Wan validation: use inner-guidance path in CustomWanPipeline (default: on).",
     )
+    parser.add_argument(
+        "--autoguidance_weight",
+        type=float,
+        default=1.0,
+        help=(
+            "Cross-step Auto-Guidance weight w = 1 + gamma (Paper Sec. 3.5 Eq. 4). "
+            "w=1.0 disables autoguidance; paper's gamma=1.2 corresponds to --autoguidance_weight 2.2."
+        ),
+    )
+    parser.add_argument(
+        "--autoguidance_bad_lora_path",
+        type=str,
+        default=None,
+        help="Path to intermediate (e.g. step-1600) LoRA checkpoint for Cross-step Auto-Guidance.",
+    )
     parser.add_argument("--revision", type=str, default=None, required=False)
     parser.add_argument("--variant", type=str, default=None)
     parser.add_argument("--cache_dir", type=str, default=None)
@@ -797,13 +840,25 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--layerwise_upcasting_skip_modules_pattern",
         type=str,
-        default=["patch_embed", "pos_embed", "x_embedder", "context_embedder", "^proj_in$", "^proj_out$", "norm"],
+        default=[
+            "patch_embed",
+            "pos_embed",
+            "x_embedder",
+            "context_embedder",
+            "time_embed",
+            "^proj_in$",
+            "^proj_out$",
+            "^cond_proj$",
+            "^time_proj$",
+            "scale_shift_table",
+            "norm",
+        ],
         nargs="+",
     )
 
 
 def _add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--dataset_config", type=str, required=True)
+    parser.add_argument("--dataset_config", type=str, default=None, required=False)
     parser.add_argument("--dataset_shuffle_buffer_size", type=int, default=1)
     parser.add_argument("--enable_precomputation", action="store_true")
     parser.add_argument("--precomputation_items", type=int, default=512)
@@ -833,11 +888,56 @@ def _add_diffusion_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--flow_logit_mean", type=float, default=0.0)
     parser.add_argument("--flow_logit_std", type=float, default=1.0)
     parser.add_argument("--flow_mode_scale", type=float, default=1.29)
+    parser.add_argument(
+        "--modality_timestamps",
+        type=str,
+        default="shared",
+        choices=["shared", "separate"],
+        help=(
+            "How to sample diffusion timestamps (sigmas) across modalities during training. "
+            "`shared` uses the same sigma for VAE/flow/seg. "
+            "`separate` samples independent sigmas for flow and seg (Modality-Decoupled Denoising, Sec. 3.4)."
+        ),
+    )
+    parser.add_argument(
+        "--multi_timestep_mode",
+        type=str,
+        default="none",
+        choices=["none", "triple_discrete"],
+        help=(
+            "Multi-timestep conditioning mode for the transformer time embedder. "
+            "`triple_discrete` feeds (t_v, t_f, t_r) into AdaLN time conditioning via zero-initialized cond_proj."
+        ),
+    )
+    parser.add_argument(
+        "--aux_loss_schedule",
+        type=str,
+        default="cosine_decay",
+        choices=["cosine_decay", "linear_decay", "constant"],
+        help="Schedule for auxiliary (flow, seg) loss weight (default: cosine_decay from aux_loss_weight to 0).",
+    )
+    parser.add_argument(
+        "--aux_loss_weight",
+        type=float,
+        default=0.2,
+        help="Initial/base weight applied to flow_loss and seg_loss (default: 0.2).",
+    )
+    parser.add_argument(
+        "--aux_dropout_prob",
+        type=float,
+        default=0.0,
+        help="Independent per-sample dropout probability for flow and role/seg auxiliary latents during training.",
+    )
 
 
 def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--training_type", type=str, choices=[x.value for x in TrainingType.__members__.values()], required=True
+    )
+    parser.add_argument(
+        "--eval_only",
+        action="store_true",
+        help="Run validation/inference only without loading training datasets or running training steps.",
     )
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=1)
@@ -951,6 +1051,8 @@ def _map_to_args_type(args: Dict[str, Any]) -> BaseArgs:
     result_args.validation_flow_guidance_scale = args.validation_flow_guidance_scale
     result_args.validation_seg_guidance_scale = args.validation_seg_guidance_scale
     result_args.validation_enable_inner_guidance = args.validation_enable_inner_guidance
+    result_args.autoguidance_weight = args.autoguidance_weight
+    result_args.autoguidance_bad_lora_path = args.autoguidance_bad_lora_path
     result_args.revision = args.revision
     result_args.variant = args.variant
     result_args.cache_dir = args.cache_dir
@@ -995,9 +1097,15 @@ def _map_to_args_type(args: Dict[str, Any]) -> BaseArgs:
     result_args.flow_logit_mean = args.flow_logit_mean
     result_args.flow_logit_std = args.flow_logit_std
     result_args.flow_mode_scale = args.flow_mode_scale
+    result_args.multi_timestep_mode = args.multi_timestep_mode
+    result_args.modality_timestamps = args.modality_timestamps
+    result_args.aux_loss_schedule = args.aux_loss_schedule
+    result_args.aux_loss_weight = args.aux_loss_weight
+    result_args.aux_dropout_prob = args.aux_dropout_prob
 
     # Training arguments
     result_args.training_type = args.training_type
+    result_args.eval_only = args.eval_only
     result_args.seed = args.seed
     result_args.batch_size = args.batch_size
     result_args.train_steps = args.train_steps
@@ -1066,6 +1174,10 @@ def _validate_model_args(args: BaseArgs):
 
 
 def _validate_dataset_args(args: BaseArgs):
+    if args.eval_only or args.train_steps <= 0:
+        return
+    if not args.dataset_config:
+        raise ValueError("`--dataset_config` must be provided when running training (`--train_steps > 0`).")
     dataset_config = pathlib.Path(args.dataset_config)
     if not dataset_config.exists():
         raise ValueError(f"Dataset config file {args.dataset_config} does not exist.")

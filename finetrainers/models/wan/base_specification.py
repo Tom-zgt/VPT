@@ -184,9 +184,9 @@ class WanTripleDiscreteTimeTextImageEmbedding(WanTimeTextImageEmbedding):
         if timestep_seq_len is None:
             timestep_seq_len = inferred_ts_seq_len
         if timestep_flow is None:
-            timestep_flow = torch.zeros_like(timestep)
+            timestep_flow = timestep
         if timestep_seg is None:
-            timestep_seg = torch.zeros_like(timestep)
+            timestep_seg = timestep
         h_flow = self.timesteps_proj(timestep_flow)
         h_seg = self.timesteps_proj(timestep_seg)
         
@@ -372,47 +372,57 @@ class FlowFeatureProcessor(ProcessorMixin):
         self.output_names = output_names
         self.flow_feature_root = flow_feature_root
 
+    def _zero_fallback(
+        self, vae: AutoencoderKLWan, latents: Optional[torch.Tensor], device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        z_dim = int(getattr(vae.config, "z_dim", 16))
+        if latents is not None and latents.ndim == 5:
+            return torch.zeros(
+                (latents.shape[0], z_dim, latents.shape[2], latents.shape[3], latents.shape[4]),
+                device=device,
+                dtype=dtype,
+            )
+        return torch.zeros((1, z_dim, 21, 60, 104), device=device, dtype=dtype)
+
     def forward(
-            self,
-            vae: AutoencoderKLWan,
-            video_path: Optional[str] = None,
-            **kwargs
+        self,
+        vae: AutoencoderKLWan,
+        video_path: Optional[str] = None,
+        latents: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> Dict[str, torch.Tensor]:
         device = vae.device
         dtype = vae.dtype
 
         if not video_path:
-            logger.warning(f"video_path not in kwargs. Skipping Flow features.")
-            return {self.output_names[0]: None}
+            logger.warning("`video_path` not in kwargs. Using zero flow features.")
+            return {self.output_names[0]: self._zero_fallback(vae, latents, device, dtype)}
 
         current_path = video_path[0] if isinstance(video_path, list) else video_path
         video_identifier = os.path.splitext(os.path.basename(current_path))[0]
-
-        # flow_feature_path = os.path.join(self.flow_feature_root, f"{video_identifier}_dim8.npy")
         flow_feature_path = os.path.join(self.flow_feature_root, f"{video_identifier}.pt")
 
         if not os.path.exists(flow_feature_path):
-            logger.warning(f"Flow feature file not found: {flow_feature_path}. Skipping.")
-            return {self.output_names[0]: None}
+            logger.warning(f"Flow feature file not found: {flow_feature_path}. Using zero tensor fallback.")
+            return {self.output_names[0]: self._zero_fallback(vae, latents, device, dtype)}
 
         try:
             flow_latents = torch.load(flow_feature_path, map_location=device, weights_only=True)
             flow_latents = flow_latents.to(device=device, dtype=dtype)
-
         except Exception as e:
-            raise RuntimeError(f"无法加载 Flow 特征文件: {flow_feature_path}") from e
+            raise RuntimeError(f"Failed to load flow feature file: {flow_feature_path}") from e
 
         if flow_latents.ndim == 4:
             flow_latents = flow_latents.unsqueeze(0)
 
         reduce_dims = tuple(range(1, flow_latents.ndim))
-
         feature_mean = flow_latents.mean(dim=reduce_dims, keepdim=True)
         feature_std = flow_latents.std(dim=reduce_dims, keepdim=True)
         flow_latents = (flow_latents - feature_mean) / (feature_std + 1e-6)
 
         return {self.output_names[0]: flow_latents}
-    
+
+
 class SegFeatureProcessor(ProcessorMixin):
     def __init__(self, output_names: List[str], seg_feature_root: str):
         super().__init__()
@@ -420,41 +430,54 @@ class SegFeatureProcessor(ProcessorMixin):
         self.output_names = output_names
         self.seg_feature_root = seg_feature_root
 
+    def _zero_fallback(
+        self, vae: AutoencoderKLWan, latents: Optional[torch.Tensor], device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        z_dim = int(getattr(vae.config, "z_dim", 16))
+        if latents is not None and latents.ndim == 5:
+            return torch.zeros(
+                (latents.shape[0], z_dim, latents.shape[2], latents.shape[3], latents.shape[4]),
+                device=device,
+                dtype=dtype,
+            )
+        return torch.zeros((1, z_dim, 21, 60, 104), device=device, dtype=dtype)
+
     def forward(
-            self,
-            vae: AutoencoderKLWan,
-            video_path: Optional[str] = None,
-            **kwargs
+        self,
+        vae: AutoencoderKLWan,
+        video_path: Optional[str] = None,
+        latents: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> Dict[str, torch.Tensor]:
         device = vae.device
         dtype = vae.dtype
 
         if not video_path:
-            logger.warning(f"video_path not in kwargs. Skipping seg features.")
-            return {self.output_names[0]: None}
+            logger.warning("`video_path` not in kwargs. Using zero seg features.")
+            return {self.output_names[0]: self._zero_fallback(vae, latents, device, dtype)}
 
         current_path = video_path[0] if isinstance(video_path, list) else video_path
         video_identifier = os.path.splitext(os.path.basename(current_path))[0]
 
-        # flow_feature_path = os.path.join(self.flow_feature_root, f"{video_identifier}_dim8.npy")
         seg_feature_path = os.path.join(self.seg_feature_root, f"{video_identifier}_rgb.pt")
-
         if not os.path.exists(seg_feature_path):
-            logger.warning(f"seg feature file not found: {seg_feature_path}. Skipping.")
-            return {self.output_names[0]: None}
+            alt_path = os.path.join(self.seg_feature_root, f"{video_identifier}.pt")
+            if os.path.exists(alt_path):
+                seg_feature_path = alt_path
+            else:
+                logger.warning(f"Seg feature file not found: {seg_feature_path}. Using zero tensor fallback.")
+                return {self.output_names[0]: self._zero_fallback(vae, latents, device, dtype)}
 
         try:
             seg_latents = torch.load(seg_feature_path, map_location=device, weights_only=True)
             seg_latents = seg_latents.to(device=device, dtype=dtype)
-
         except Exception as e:
-            raise RuntimeError(f"无法加载 seg 特征文件: {seg_feature_path}") from e
+            raise RuntimeError(f"Failed to load seg feature file: {seg_feature_path}") from e
 
         if seg_latents.ndim == 4:
             seg_latents = seg_latents.unsqueeze(0)
 
         reduce_dims = tuple(range(1, seg_latents.ndim))
-
         feature_mean = seg_latents.mean(dim=reduce_dims, keepdim=True)
         feature_std = seg_latents.std(dim=reduce_dims, keepdim=True)
         seg_latents = (seg_latents - feature_mean) / (feature_std + 1e-6)
@@ -605,6 +628,10 @@ class WanModelSpecification(ModelSpecification):
             validation_flow_guidance_scale: float = 0.8,
             validation_seg_guidance_scale: float = 0.8,
             validation_enable_inner_guidance: bool = True,
+            autoguidance_weight: float = 1.0,
+            autoguidance_bad_lora_path: Optional[str] = None,
+            aux_dropout_prob: float = 0.0,
+            multi_timestep_mode: Optional[str] = None,
             tokenizer_id: Optional[str] = None,
             text_encoder_id: Optional[str] = None,
             transformer_id: Optional[str] = None,
@@ -637,6 +664,7 @@ class WanModelSpecification(ModelSpecification):
             vae_dtype=vae_dtype,
             revision=revision,
             cache_dir=cache_dir,
+            multi_timestep_mode=multi_timestep_mode,
         )
         self.save_videos_dir = save_videos_dir
         self.val_num_per_prompt = val_num_per_prompt
@@ -645,11 +673,22 @@ class WanModelSpecification(ModelSpecification):
         self.validation_flow_guidance_scale = validation_flow_guidance_scale
         self.validation_seg_guidance_scale = validation_seg_guidance_scale
         self.validation_enable_inner_guidance = validation_enable_inner_guidance
+        self.autoguidance_weight = autoguidance_weight
+        self.autoguidance_bad_lora_path = autoguidance_bad_lora_path
+        self.aux_dropout_prob = float(aux_dropout_prob)
+
+        flow_in_channels = int(os.environ.get("WAN_FLOW_IN_CHANNELS", flow_in_channels))
+        flow_out_channels = int(os.environ.get("WAN_FLOW_OUT_CHANNELS", flow_out_channels))
+        seg_in_channels = int(os.environ.get("WAN_SEG_IN_CHANNELS", seg_in_channels))
+        seg_out_channels = int(os.environ.get("WAN_SEG_OUT_CHANNELS", seg_out_channels))
 
         self.flow_in_channels = flow_in_channels
         self.flow_out_channels = flow_out_channels
         self.seg_in_channels = seg_in_channels
         self.seg_out_channels = seg_out_channels
+
+        flow_feature_root = os.environ.get("WAN_FLOW_FEATURE_ROOT", flow_feature_root)
+        seg_feature_root = os.environ.get("WAN_SEG_FEATURE_ROOT", seg_feature_root)
 
 
 
@@ -740,12 +779,16 @@ class WanModelSpecification(ModelSpecification):
         )
         new_config = original_config.copy()
 
+        import inspect as _inspect
+        _accepted = set(_inspect.signature(OriginalWanTransformer3DModel.__init__).parameters)
+        for _k in [k for k in list(new_config) if not k.startswith("_") and k not in _accepted]:
+            _dropped = new_config.pop(_k)
+            logger.info(f"Dropping transformer config key unsupported by installed diffusers: {_k}={_dropped!r}")
+
         new_config['flow_in_channels'] = self.flow_in_channels
         new_config['flow_out_channels'] = self.flow_out_channels
         new_config['seg_in_channels'] = self.seg_in_channels
         new_config['seg_out_channels'] = self.seg_out_channels
-
-
 
         transformer = DualStreamTransformer3DModel(**new_config)
 
@@ -796,11 +839,15 @@ class WanModelSpecification(ModelSpecification):
             new_out_b_reshaped[:, :old_ch] = old_out_b_reshaped
             transformer.proj_out.bias.data = new_out_b_reshaped.reshape(patch_vol * new_ch)
 
-        logger.info("Weight copy and zero-initialization complete for 4 streams.")
+        logger.info("Weight copy and zero-initialization complete for 3 modalities (video + flow + role/seg).")
 
         del original_transformer
         del original_sd
         del copied_weights
+
+        if getattr(self, "multi_timestep_mode", "none") == "triple_discrete":
+            _maybe_enable_triple_discrete_timestep_conditioning(transformer)
+            logger.info("Enabled Wan triple-discrete timestep conditioning (flow + seg discrete timesteps).")
 
         transformer.to(self.transformer_dtype)
 
@@ -811,6 +858,28 @@ class WanModelSpecification(ModelSpecification):
         )
 
         return {"transformer": transformer, "scheduler": scheduler}
+
+    def build_autoguidance_bad_transformer_copy_from_reference(
+            self, reference_transformer: nn.Module
+    ) -> DualStreamTransformer3DModel:
+        """Build a second dual-stream transformer mirroring ``reference_transformer`` for Cross-step Auto-Guidance."""
+        from finetrainers.models.wan.custome import _copy_transformer_weights_inplace, _unwrap_for_state_dict_clone
+
+        dm = self.load_diffusion_models()
+        fresh: DualStreamTransformer3DModel = dm["transformer"]
+        ref = _unwrap_for_state_dict_clone(reference_transformer)
+        if isinstance(ref.condition_embedder, WanTripleDiscreteTimeTextImageEmbedding) and not isinstance(
+            fresh.condition_embedder, WanTripleDiscreteTimeTextImageEmbedding
+        ):
+            _maybe_enable_triple_discrete_timestep_conditioning(fresh)
+        peft_cfg = getattr(ref, "peft_config", None) or getattr(reference_transformer, "peft_config", None)
+        if peft_cfg:
+            for adapter_name, cfg in peft_cfg.items():
+                fresh.add_adapter(cfg, adapter_name=adapter_name)
+        _copy_transformer_weights_inplace(fresh, reference_transformer)
+        fresh.to(self.transformer_dtype)
+        fresh.eval()
+        return fresh
 
     def load_pipeline(
             self,
@@ -939,6 +1008,7 @@ class WanModelSpecification(ModelSpecification):
             sigmas_seg: Optional[torch.Tensor] = None,
             generator: Optional[torch.Generator] = None,
             compute_posterior: bool = True,
+            return_aux_masks: bool = False,
             **kwargs,
     ) -> Tuple[torch.Tensor, ...]:
         compute_posterior = False
@@ -976,19 +1046,19 @@ class WanModelSpecification(ModelSpecification):
                 elif latent_condition.shape[1] != latents.shape[1]:
                     raise ValueError("latent_condition has unexpected channel dimension.")
             del posterior
-        # print("latents.shape:", latents.shape)
+
         flow_latents = latent_model_conditions.pop("flow_latents", None)
         seg_latents = latent_model_conditions.pop("seg_latents", None)
 
-        # print(seg_latents)
         if seg_latents is not None:
-            seg_latents = seg_latents[:,:,:latents.shape[2],:latents.shape[3],:latents.shape[4]]
+            seg_latents = seg_latents[:, :, :latents.shape[2], :latents.shape[3], :latents.shape[4]]
         else:
             seg_latents = torch.zeros_like(latents)
         if flow_latents is not None:
-            flow_latents = flow_latents[:,:,:latents.shape[2],:latents.shape[3],:latents.shape[4]]
+            flow_latents = flow_latents[:, :, :latents.shape[2], :latents.shape[3], :latents.shape[4]]
         else:
             flow_latents = torch.zeros_like(latents)
+
         noise_vae = torch.zeros_like(latents).normal_(generator=generator)
         noise_flow = torch.zeros_like(flow_latents).normal_(generator=generator)
         noise_seg = torch.zeros_like(seg_latents).normal_(generator=generator)
@@ -999,6 +1069,23 @@ class WanModelSpecification(ModelSpecification):
         vae_noisy_latents = FF.flow_match_xt(latents, noise_vae, sigmas)
         flow_noisy_latents = FF.flow_match_xt(flow_latents, noise_flow, sigmas_flow)
         seg_noisy_latents = FF.flow_match_xt(seg_latents, noise_seg, sigmas_seg)
+
+        # Independent auxiliary-latent dropout (Paper Sec. 3.3 / Appendix A):
+        # Zero the noisy auxiliary input with probability `aux_dropout_prob` so the model matches
+        # the unconditional auxiliary branch (`latents_no_flow` / `latents_no_seg`) at inference.
+        keep_flow_mask: Optional[torch.Tensor] = None
+        keep_seg_mask: Optional[torch.Tensor] = None
+        aux_drop_p = float(getattr(self, "aux_dropout_prob", 0.0))
+        if transformer.training and aux_drop_p > 0.0:
+            bsz = latents.shape[0]
+            keep_flow_mask = (
+                torch.rand((bsz, 1, 1, 1, 1), device=latents.device, generator=generator) >= aux_drop_p
+            ).to(dtype=flow_noisy_latents.dtype)
+            keep_seg_mask = (
+                torch.rand((bsz, 1, 1, 1, 1), device=latents.device, generator=generator) >= aux_drop_p
+            ).to(dtype=seg_noisy_latents.dtype)
+            flow_noisy_latents = flow_noisy_latents * keep_flow_mask
+            seg_noisy_latents = seg_noisy_latents * keep_seg_mask
 
         timesteps = (sigmas.flatten() * 1000.0).long()
         timesteps_flow = None
@@ -1015,8 +1102,7 @@ class WanModelSpecification(ModelSpecification):
         else:
             vae_i2v_noisy_latents = vae_noisy_latents
 
-        noisy_latents = torch.cat([vae_i2v_noisy_latents, flow_noisy_latents, seg_noisy_latents],
-                                  dim=1)
+        noisy_latents = torch.cat([vae_i2v_noisy_latents, flow_noisy_latents, seg_noisy_latents], dim=1)
 
         latent_model_conditions["hidden_states"] = noisy_latents.to(latents.dtype)
 
@@ -1036,21 +1122,33 @@ class WanModelSpecification(ModelSpecification):
         flow_out_channels = transformer.config.flow_out_channels
         seg_out_channels = transformer.config.seg_out_channels
 
-        pred_vae,  pred_flow, pred_seg = torch.split(
+        pred_vae, pred_flow, pred_seg = torch.split(
             pred,
             [vae_out_channels, flow_out_channels, seg_out_channels],
-            dim=1
+            dim=1,
         )
 
         target_vae = FF.flow_match_target(noise_vae, latents)
         target_flow = FF.flow_match_target(noise_flow, flow_latents)
         target_seg = FF.flow_match_target(noise_seg, seg_latents)
 
+        if return_aux_masks:
+            return (
+                pred_vae,
+                target_vae,
+                pred_flow,
+                target_flow,
+                pred_seg,
+                target_seg,
+                sigmas,
+                keep_flow_mask,
+                keep_seg_mask,
+            )
         return pred_vae, target_vae, pred_flow, target_flow, pred_seg, target_seg, sigmas
 
     def validation(
             self,
-            pipeline: Union[WanPipeline, WanImageToVideoPipeline],
+            pipeline: Union[WanPipeline, WanImageToVideoPipeline, CustomWanPipeline],
             prompt: str,
             ori_prompt: str,
             image: Optional[PIL.Image.Image] = None,
@@ -1067,6 +1165,8 @@ class WanModelSpecification(ModelSpecification):
             if isinstance(x, (list, tuple)):
                 return x[0]
             return x
+
+        save_videos_dir = kwargs.pop("save_videos_dir", None) or self.save_videos_dir or "./outputs/validation_videos"
 
         per_row_val = kwargs.pop("val_num_per_prompt", None)
         try:
@@ -1101,6 +1201,29 @@ class WanModelSpecification(ModelSpecification):
         seg_guidance_scale = _pop_float("seg_guidance_scale", self.validation_seg_guidance_scale)
         enable_inner_guidance = _pop_bool("enable_inner_guidance", self.validation_enable_inner_guidance)
 
+        ag_w_raw = kwargs.pop("autoguidance_w", None)
+        if ag_w_raw is None:
+            ag_env = os.environ.get("WAN_AUTOGUIDANCE_WEIGHT", None)
+            try:
+                autoguidance_w = float(ag_env) if ag_env is not None else float(self.autoguidance_weight)
+            except (TypeError, ValueError):
+                autoguidance_w = 1.0
+        else:
+            try:
+                autoguidance_w = float(ag_w_raw)
+            except (TypeError, ValueError):
+                autoguidance_w = 1.0
+
+        ag_path_raw = kwargs.pop("autoguidance_bad_lora_path", None)
+        if ag_path_raw is None or (isinstance(ag_path_raw, str) and not ag_path_raw.strip()):
+            autoguidance_bad_lora_path = (
+                (os.environ.get("WAN_AUTOGUIDANCE_BAD_LORA", "") or "").strip()
+                or (self.autoguidance_bad_lora_path or "").strip()
+                or None
+            )
+        else:
+            autoguidance_bad_lora_path = str(ag_path_raw).strip()
+
         # Match ``CustomWanPipeline.__call__`` defaults when the validation row omits geometry.
         if height is None:
             height = 480
@@ -1122,23 +1245,23 @@ class WanModelSpecification(ModelSpecification):
         )
         eval_fps = _wan_eval_video_fps()
 
-        if self.save_videos_dir and os.environ.get("WAN_SKIP_EXISTING_VIDEO", "") == "1":
+        if save_videos_dir and os.environ.get("WAN_SKIP_EXISTING_VIDEO", "") == "1":
             if use_videorepa_names and effective_val_num == 1:
                 skip_stem = _wan_fs_safe_stem("_".join(ori_s.rstrip(".").split()), ".mp4")
-                skip_path = os.path.join(self.save_videos_dir, skip_stem + ".mp4")
+                skip_path = os.path.join(save_videos_dir, skip_stem + ".mp4")
                 if skip_path and os.path.isfile(skip_path):
                     logger.info("Skip validation (existing output): %s", skip_path)
                     return []
             elif use_vbench_names:
                 all_exist = all(
-                    os.path.isfile(os.path.join(self.save_videos_dir, f"{vbench_stem}-{i}.mp4"))
+                    os.path.isfile(os.path.join(save_videos_dir, f"{vbench_stem}-{i}.mp4"))
                     for i in range(effective_val_num)
                 )
                 if all_exist:
                     logger.info(
                         "Skip validation (vbench outputs exist 0..%s): %s",
                         effective_val_num - 1,
-                        self.save_videos_dir,
+                        save_videos_dir,
                     )
                     return []
 
@@ -1159,8 +1282,14 @@ class WanModelSpecification(ModelSpecification):
             "seg_guidance_scale": seg_guidance_scale,
             "enable_inner_guidance": enable_inner_guidance,
         }
+        if autoguidance_bad_lora_path and abs(autoguidance_w - 1.0) > 1e-6:
+            generation_kwargs["autoguidance_bad_lora_path"] = autoguidance_bad_lora_path
+            generation_kwargs["autoguidance_w"] = float(autoguidance_w)
+            logger.info("Wan validation: autoguidance w=%s bad_lora=%s", autoguidance_w, autoguidance_bad_lora_path)
+
         device = pipeline.device
-        pipeline = CustomWanPipeline(pipeline)
+        if not isinstance(pipeline, CustomWanPipeline):
+            pipeline = CustomWanPipeline(pipeline)
         pipeline = pipeline.to(device)
         if self.transformer_config.get("image_dim", None) is not None:
             if image is None and video is None:
@@ -1189,7 +1318,7 @@ class WanModelSpecification(ModelSpecification):
 
         def _save_one_multi_index(video, index: int) -> None:
             video_name = ""
-            os.makedirs(self.save_videos_dir, exist_ok=True)
+            os.makedirs(save_videos_dir, exist_ok=True)
             try:
                 max_seqlen = 240
                 log_prompt = prompt_s
@@ -1199,7 +1328,7 @@ class WanModelSpecification(ModelSpecification):
                     save_stem = vbench_stem
                 else:
                     save_stem = _wan_fs_safe_stem(log_prompt, f"-{index}.mp4")
-                video_name = f"{self.save_videos_dir}/{save_stem}-{index}.mp4"
+                video_name = f"{save_videos_dir}/{save_stem}-{index}.mp4"
                 imageio.mimsave(video_name, video, fps=eval_fps, quality=10)
                 print(f"✨ 视频已保存到本地: {video_name}")
             except Exception:
@@ -1219,34 +1348,29 @@ class WanModelSpecification(ModelSpecification):
             kw_one = get_non_null_items({**generation_kwargs, "num_videos_per_prompt": 1})
             videos = pipeline(**kw_one).frames
             video = videos[0]
-            # --- 新增：保存 PIL Image 列表到文件夹 ---
-            # 建议增加时间戳或唯一 ID 文件夹，防止多次运行被覆盖
-            os.makedirs(self.save_videos_dir, exist_ok=True)
+            os.makedirs(save_videos_dir, exist_ok=True)
             if use_videorepa_names:
-                # VideoREPA inference/generate.py: f"{'_'.join(caption.rstrip('.').split(' '))}.mp4" (short caption)
                 file_stem = _wan_fs_safe_stem("_".join(ori_s.rstrip(".").split()), ".mp4")
                 csv_fname = f"{file_stem}.mp4"
-                video_name = f"{self.save_videos_dir}/{file_stem}.mp4"
+                video_name = f"{save_videos_dir}/{file_stem}.mp4"
             elif use_vbench_names:
-                # VBench: ``{prompt_en}-{i}.mp4`` (VBench-master).
                 file_stem = vbench_stem
                 csv_fname = f"{file_stem}-0.mp4"
-                video_name = f"{self.save_videos_dir}/{csv_fname}"
+                video_name = f"{save_videos_dir}/{csv_fname}"
             else:
                 file_stem = _wan_fs_safe_stem(
                     f"{time.strftime('%Y%m%d-%H%M%S')}_{ori_s.replace(' ', '_')}",
                     ".mp4",
                 )
                 csv_fname = f"{file_stem}.mp4"
-                video_name = f"{self.save_videos_dir}/{file_stem}.mp4"
+                video_name = f"{save_videos_dir}/{file_stem}.mp4"
             try:
                 imageio.mimsave(video_name, video, fps=eval_fps, quality=10)
             except Exception:
                 print(f"can not save {video_name}")
-                pass
 
             print(f"✨ 视频已保存到本地: {video_name}")
-            csv_target = _wan_video_record_csv_path(self.save_videos_dir)
+            csv_target = _wan_video_record_csv_path(save_videos_dir)
             if csv_target:
                 try:
                     csv_dir = os.path.dirname(os.path.abspath(csv_target))
@@ -1260,15 +1384,7 @@ class WanModelSpecification(ModelSpecification):
                         csv_target,
                         exc,
                     )
-            
-            
-            # if isinstance(video, list):
-            #     for i, img in enumerate(video):
-            #         # img 是 PIL.Image 对象
-            #         img_path = os.path.join(save_img_dir, f"frame_{i:04d}.png")
-            #         img.save(img_path)
-                
-            #     print(f"✨ 视频帧已安全备份至目录: {save_img_dir} (共 {len(video)} 帧)")
+
         return [VideoArtifact(value=video)]
 
     def _save_lora_weights(

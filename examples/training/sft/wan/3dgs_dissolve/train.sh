@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Training launcher for VPT (dual-stream flow + role/seg Wan LoRA fine-tuning).
+# Training launcher for VPT (dual-stream optical-flow + role-aware Wan LoRA).
 #
 # Prerequisite: prepare the data first (see data_preparation/README.md):
 #   data/videos_data/videos/       RGB clips (WISA-80K)
-#   data/latent_data/flow_videos/  RAFT optical-flow      (auxiliary modality)
-#   data/latent_data/seg_videos/   Qwen3-VL + SAM3 maps   (auxiliary modality)
-# The flow/seg roots are read from WanModelSpecification defaults; role/flow
-# (triple-discrete) timestep decoupling and auxiliary-loss annealing are enabled
-# automatically by the trainer when those latents are present.
+#   data/latent_data/flow_videos/  RAFT optical-flow latents (.pt)
+#   data/latent_data/seg_videos/   Qwen3-VL + SAM3 role-map latents (_rgb.pt)
 #
 # Standard torchrun launch (single- or multi-node). Topology via env vars:
 # NNODES, NODE_RANK, NPROC_PER_NODE, MASTER_ADDR, MASTER_PORT. Single node needs
@@ -19,7 +16,7 @@ set -euo pipefail
 
 # ---- paths (override via env) ----------------------------------------------
 SCRIPT_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_SELF}/../../../../../.." && pwd)}"
+REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_SELF}/../../../../.." && pwd)}"
 SCRIPT_DIR="examples/training/sft/wan/3dgs_dissolve"
 
 # Base Wan model: a local dir or a HuggingFace repo id.
@@ -28,16 +25,27 @@ TRAINING_DATASET_CONFIG="${TRAINING_DATASET_CONFIG:-${SCRIPT_DIR}/training.json}
 VALIDATION_DATASET_FILE="${VALIDATION_DATASET_FILE:-${SCRIPT_DIR}/videophy.json}"
 OUTPUT_DIR="${OUTPUT_DIR:-./outputs/vpt_train}"
 
-# ---- training hyper-parameters (paper defaults) ----------------------------
+# ---- training hyper-parameters (matched to paper & released LoRA) ----------
 TRAIN_STEPS="${TRAIN_STEPS:-2000}"        # released LoRA is the step-2000 checkpoint
 BATCH_SIZE="${BATCH_SIZE:-6}"             # per-GPU; 8 GPUs -> global batch 48
-LR="${LR:-5e-5}"
+LR="${LR:-1e-5}"
+LR_WARMUP_STEPS="${LR_WARMUP_STEPS:-400}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-0.2}"
 RANK="${RANK:-32}"
 LORA_ALPHA="${LORA_ALPHA:-32}"
-CHECKPOINTING_STEPS="${CHECKPOINTING_STEPS:-1000}"
-VALIDATION_STEPS="${VALIDATION_STEPS:-1000}"
-RESUME="${RESUME:-latest}"                # "latest" to resume, or a step dir
-REPORT_TO="${REPORT_TO:-none}"            # none | wandb (set WANDB_MODE=offline for offline)
+
+# Modality-Decoupled Denoising & Auxiliary Loss Annealing (Paper Sec. 3.4)
+MULTI_TIMESTEP_MODE="${MULTI_TIMESTEP_MODE:-triple_discrete}"  # none | triple_discrete
+MODALITY_TIMESTAMPS="${MODALITY_TIMESTAMPS:-separate}"         # shared | separate
+AUX_LOSS_SCHEDULE="${AUX_LOSS_SCHEDULE:-cosine_decay}"         # cosine_decay | linear_decay | constant
+AUX_LOSS_WEIGHT="${AUX_LOSS_WEIGHT:-0.2}"
+AUX_DROPOUT_PROB="${AUX_DROPOUT_PROB:-0.1}"                    # Paper Sec. 3.3 / Appendix A (set 0.0 to disable)
+
+# Checkpoint every 400 steps -> saves step 001600 (for Cross-step Auto-Guidance) and step 002000 (final).
+CHECKPOINTING_STEPS="${CHECKPOINTING_STEPS:-400}"
+VALIDATION_STEPS="${VALIDATION_STEPS:-1000}"                   # set <=0 to disable periodic validation
+RESUME="${RESUME:-latest}"                                     # "latest" to resume, or a step number
+REPORT_TO="${REPORT_TO:-none}"                                 # none | wandb (set WANDB_MODE=offline for offline)
 
 # ---- distributed topology (standard torchrun) ------------------------------
 NNODES="${NNODES:-1}"
@@ -51,7 +59,8 @@ DP_DEGREE=$(( NNODES * NPROC_PER_NODE ))
 cd "$REPO_ROOT"
 
 echo "-------------------- train.sh --------------------"
-echo "nodes=$NNODES x gpus=$NPROC_PER_NODE (dp=$DP_DEGREE)  train_steps=$TRAIN_STEPS  lr=$LR  batch=$BATCH_SIZE"
+echo "nodes=$NNODES x gpus=$NPROC_PER_NODE (dp=$DP_DEGREE)  train_steps=$TRAIN_STEPS  lr=$LR  warmup=$LR_WARMUP_STEPS  wd=$WEIGHT_DECAY  batch=$BATCH_SIZE"
+echo "multi_ts=$MULTI_TIMESTEP_MODE  modality_ts=$MODALITY_TIMESTAMPS  aux_sched=$AUX_LOSS_SCHEDULE (w=$AUX_LOSS_WEIGHT, drop=$AUX_DROPOUT_PROB)"
 echo "dataset=$TRAINING_DATASET_CONFIG  output_dir=$OUTPUT_DIR"
 echo "--------------------------------------------------"
 
@@ -64,6 +73,11 @@ torchrun --nproc_per_node="$NPROC_PER_NODE" --nnodes="$NNODES" --node_rank="$NOD
   --dataset_shuffle_buffer_size 1 \
   --dataloader_num_workers 1 \
   --flow_weighting_scheme logit_normal \
+  --multi_timestep_mode "$MULTI_TIMESTEP_MODE" \
+  --modality_timestamps "$MODALITY_TIMESTAMPS" \
+  --aux_loss_schedule "$AUX_LOSS_SCHEDULE" \
+  --aux_loss_weight "$AUX_LOSS_WEIGHT" \
+  --aux_dropout_prob "$AUX_DROPOUT_PROB" \
   --training_type lora \
   --seed 42 \
   --batch_size "$BATCH_SIZE" \
@@ -81,9 +95,9 @@ torchrun --nproc_per_node="$NPROC_PER_NODE" --nnodes="$NNODES" --node_rank="$NOD
   --optimizer adamw \
   --lr "$LR" \
   --lr_scheduler constant_with_warmup \
-  --lr_warmup_steps 1000 \
+  --lr_warmup_steps "$LR_WARMUP_STEPS" \
   --lr_num_cycles 0 \
-  --beta1 0.9 --beta2 0.99 --weight_decay 1e-4 --epsilon 1e-8 --max_grad_norm 1.0 \
+  --beta1 0.9 --beta2 0.99 --weight_decay "$WEIGHT_DECAY" --epsilon 1e-8 --max_grad_norm 1.0 \
   --validation_dataset_file "$VALIDATION_DATASET_FILE" \
   --validation_steps "$VALIDATION_STEPS" \
   --tracker_name finetrainers-wan-vpt \

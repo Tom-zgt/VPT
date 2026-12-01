@@ -2,57 +2,91 @@ import functools
 import json
 import math
 import os
+import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Union
-import cv2
-import numpy as np
-from PIL import Image
 
+import cv2
 import datasets.distributed
-from finetrainers.models.wan.custome import CustomWanPipeline
+import numpy as np
 import torch
 import torch.nn as nn
 import wandb
-
 from diffusers import DiffusionPipeline
 from diffusers.hooks import apply_layerwise_casting
 from diffusers.training_utils import cast_training_params
-from diffusers.utils import export_to_video
 from huggingface_hub import create_repo, upload_folder
-from peft import LoraConfig, get_peft_model_state_dict
+from peft import LoraConfig, get_peft_model_state_dict, set_peft_model_state_dict
+from PIL import Image
+from safetensors.torch import load_file
 from tqdm import tqdm
 
 from finetrainers import data, logging, models, optimizer, parallel, utils
 from finetrainers.args import BaseArgsType
 from finetrainers.config import TrainingType
+from finetrainers.models.wan.custome import AUTOGUIDANCE_BAD_ADAPTER_NAME, CustomWanPipeline
 from finetrainers.state import TrainState
 
 from ..base import Trainer
 from .config import SFTFullRankConfig, SFTLowRankConfig
-from torch.utils.data.dataloader import default_collate
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 ArgsType = Union[BaseArgsType, SFTFullRankConfig, SFTLowRankConfig]
 
 logger = logging.get_logger()
 
-cv2.setNumThreads(0) 
+cv2.setNumThreads(0)
 cv2.ocl.setUseOpenCL(False)
 
-def save_video_opencv(frames: List[Image.Image], output_path: str, fps: int = 27):
+
+def _wan_condition_embedder_timestamp_modules(transformer: nn.Module) -> List[nn.Module]:
+    """Wan ``condition_embedder`` timestamp path: ``time_embedder`` + ``time_proj``."""
+    ce = getattr(transformer, "condition_embedder", None)
+    if ce is None:
+        return []
+    out: List[nn.Module] = []
+    for attr in ("time_embedder", "time_proj"):
+        m = getattr(ce, attr, None)
+        if isinstance(m, nn.Module):
+            out.append(m)
+    return out
+
+
+def _imageio_writer():
+    import imageio
+
+    return imageio
+
+
+def save_video_opencv(frames: List[Image.Image], output_path: str, fps: int = 16):
+    """Save a list of PIL frames as an H.264 mp4 staged via local temp storage."""
     if len(frames) == 0:
         return
-    frame = frames[0].convert("RGB")
-    w, h = frame.size
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    video_writer = cv2.VideoWriter(output_path, fourcc, fps, (w, h))
-    for pil_img in frames:
-        rgb_img = pil_img.convert("RGB")
-        np_img = np.array(rgb_img)
-        bgr_img = cv2.cvtColor(np_img, cv2.COLOR_RGB2BGR)
-        video_writer.write(bgr_img)
-    video_writer.release()
+
+    target_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(target_dir, exist_ok=True)
+
+    staging_dir = os.environ.get("FINETRAINERS_VIDEO_STAGE_DIR", "/tmp")
+    os.makedirs(staging_dir, exist_ok=True)
+    tmp_path = os.path.join(staging_dir, f".video_stage_{uuid.uuid4().hex}_{os.path.basename(output_path)}")
+
+    imageio = _imageio_writer()
+    try:
+        rgb_frames = [np.asarray(f.convert("RGB")) for f in frames]
+        imageio.mimsave(tmp_path, rgb_frames, fps=fps, quality=10)
+        try:
+            os.replace(tmp_path, output_path)
+        except OSError:
+            shutil.copyfile(tmp_path, output_path)
+            os.remove(tmp_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 class SFTTrainer(Trainer):
@@ -74,8 +108,14 @@ class SFTTrainer(Trainer):
         self.optimizer = None
         self.lr_scheduler = None
         self.checkpointer = None
+        self.dataset = None
+        self.dataloader = None
         self.model_specification = model_specification
         self._are_condition_models_loaded = False
+
+    @property
+    def _is_eval_only(self) -> bool:
+        return bool(getattr(self.args, "eval_only", False)) or self.args.train_steps <= 0
 
     def run(self) -> None:
         try:
@@ -84,11 +124,20 @@ class SFTTrainer(Trainer):
             self._prepare_trainable_parameters()
             self.state.parallel_backend.wait_for_everyone()
             self._prepare_for_training()
-            self._prepare_dataset()
-            self._prepare_checkpointing()
-            self._train()
+            if self._is_eval_only:
+                # In eval-only mode without an explicit safetensors file, allow loading a DCP checkpoint.
+                if self.args.resume_from_checkpoint and not self.args.load_lora_weights11:
+                    self._prepare_checkpointing()
+                self._validate(step=0, final_validation=False)
+                self.state.parallel_backend.wait_for_everyone()
+                self._delete_components()
+                self.state.parallel_backend.destroy()
+            else:
+                self._prepare_dataset()
+                self._prepare_checkpointing()
+                self._train()
         except Exception as e:
-            logger.error(f"Error during training: {e}")
+            logger.error(f"Error during training/evaluation: {e}")
             self.state.parallel_backend.destroy()
             raise e
 
@@ -98,6 +147,16 @@ class SFTTrainer(Trainer):
         self._set_components(diffusion_components)
         if self.state.parallel_backend.pipeline_parallel_enabled:
             raise NotImplementedError("Pipeline parallelism is not supported yet. This will be supported in the future.")
+
+    def _resolve_lora_weights_file(self, path_or_dir: Optional[str]) -> Optional[str]:
+        if not path_or_dir:
+            return None
+        candidate = path_or_dir
+        if os.path.isdir(candidate):
+            candidate = os.path.join(candidate, "pytorch_lora_weights.safetensors")
+        if os.path.isfile(candidate):
+            return candidate
+        return None
 
     def _prepare_trainable_parameters(self) -> None:
         logger.info("Initializing trainable parameters")
@@ -117,8 +176,36 @@ class SFTTrainer(Trainer):
                 skip_modules_pattern=self.args.layerwise_upcasting_skip_modules_pattern,
                 non_blocking=True,
             )
+
         if self.args.training_type == TrainingType.LORA:
+            pretrained_lora_sd: Optional[Dict[str, torch.Tensor]] = None
+            resolved_lora_file = self._resolve_lora_weights_file(self.args.load_lora_weights11)
+            if self.args.load_lora_weights11 and resolved_lora_file is None:
+                raise FileNotFoundError(
+                    f"`--load_lora_weights11` was set to {self.args.load_lora_weights11!r}, "
+                    "but no safetensors file was found."
+                )
+            if resolved_lora_file is not None:
+                logger.info(f"Loading pretrained VPT LoRA & custom layer weights from: {resolved_lora_file}")
+                pretrained_lora_sd = load_file(resolved_lora_file)
+                if any("cond_proj" in k for k in pretrained_lora_sd):
+                    from finetrainers.models.wan.base_specification import (
+                        _maybe_enable_triple_discrete_timestep_conditioning,
+                    )
+
+                    _maybe_enable_triple_discrete_timestep_conditioning(self.transformer)
+                    logger.info(
+                        "Detected `cond_proj` in pretrained LoRA checkpoint — enabled Wan triple-discrete timestep conditioning."
+                    )
+
             modules_to_save = ["patch_embedding", "proj_out"]
+            if any("cond_proj" in name for name, _ in self.transformer.named_modules()):
+                modules_to_save.extend(["time_embedder", "time_proj", "scale_shift_table"])
+                logger.info(
+                    "LoRA: added time_embedder + time_proj + scale_shift_table to modules_to_save "
+                    "(triple-discrete time path + AdaLN shift/scale tables)."
+                )
+
             transformer_lora_config = LoraConfig(
                 r=self.args.rank,
                 lora_alpha=self.args.lora_alpha,
@@ -127,34 +214,26 @@ class SFTTrainer(Trainer):
                 modules_to_save=modules_to_save,
             )
             self.transformer.add_adapter(transformer_lora_config)
-            if os.path.exists(self.args.load_lora_weights11):
-                pretrained_lora_path = self.args.load_lora_weights11
-                from safetensors.torch import load_file
-                state_dict = load_file(pretrained_lora_path)
-                lora_keys = {}
-            
-                target_modules = ["patch_embedding", "proj_out"]
-                
-                for k, v in state_dict.items():
-                    is_custom = any(m in k for m in target_modules) and "lora" not in k
-                    if is_custom:
-                        clean_key = k.replace("transformer.", "")
-                        lora_keys[clean_key] = v
-                    else:
-                        lora_keys[k] = v
-                from peft import set_peft_model_state_dict
-                set_peft_model_state_dict(self.transformer, lora_keys)
 
-
+            if pretrained_lora_sd is not None:
+                clean_sd = {
+                    (k[len("transformer.") :] if k.startswith("transformer.") else k): v
+                    for k, v in pretrained_lora_sd.items()
+                }
+                load_result = set_peft_model_state_dict(self.transformer, clean_sd)
+                if load_result.unexpected_keys:
+                    logger.warning(
+                        f"Unexpected keys while loading {resolved_lora_file}: {load_result.unexpected_keys[:10]}"
+                    )
+                else:
+                    logger.info(f"Successfully loaded all {len(clean_sd)} LoRA + custom keys from {resolved_lora_file}.")
 
             for name, param in self.transformer.named_parameters():
                 if any(m in name for m in modules_to_save):
                     param.requires_grad = True
                     logger.debug(f"Unfreezing parameter: {name}")
 
-
-
-        if parallel_backend.data_sharding_enabled:
+        if parallel_backend.data_sharding_enabled or self._is_eval_only:
             self.transformer.to(dtype=self.args.transformer_dtype)
         else:
             if self.args.training_type == TrainingType.LORA:
@@ -162,7 +241,8 @@ class SFTTrainer(Trainer):
                 target_dtype = self.args.transformer_dtype
                 self.transformer.patch_embedding.to(dtype=target_dtype)
                 self.transformer.proj_out.to(dtype=target_dtype)
-                    
+                for _mod in _wan_condition_embedder_timestamp_modules(self.transformer):
+                    _mod.to(dtype=target_dtype)
 
     def _prepare_for_training(self) -> None:
         parallel_backend = self.state.parallel_backend
@@ -175,9 +255,18 @@ class SFTTrainer(Trainer):
                 device_mesh=parallel_backend.get_mesh()["tp"],
                 transformer=self.transformer,
             )
-        if self.args.gradient_checkpointing:
+        if self.args.gradient_checkpointing and not self._is_eval_only:
             utils.apply_activation_checkpointing(self.transformer, checkpointing_type="full")
         self._maybe_torch_compile()
+
+        if self._is_eval_only:
+            self._move_components_to_device()
+            self.state.train_state = TrainState()
+            self._init_logging()
+            self._init_trackers()
+            self._init_directories_and_repositories()
+            return
+
         if parallel_backend.data_sharding_enabled:
             if self.args.parallel_backend == "accelerate":
                 raise NotImplementedError("Data sharding is not supported with Accelerate yet.")
@@ -207,7 +296,9 @@ class SFTTrainer(Trainer):
 
         self._move_components_to_device()
         model_parts = [self.transformer]
-        self.state.num_trainable_parameters = sum(p.numel() for m in model_parts for p in m.parameters() if p.requires_grad)
+        self.state.num_trainable_parameters = sum(
+            p.numel() for m in model_parts for p in m.parameters() if p.requires_grad
+        )
         logger.info("Initializing optimizer and lr scheduler")
         self.state.train_state = TrainState()
         self.optimizer = optimizer.get_optimizer(
@@ -259,7 +350,7 @@ class SFTTrainer(Trainer):
             datasets_list.append(dataset)
         dataset = data.combine_datasets(datasets_list, buffer_size=self.args.dataset_shuffle_buffer_size, shuffle=True)
         dataloader = self.state.parallel_backend.prepare_dataloader(
-            dataset, batch_size=1, num_workers=self.args.dataloader_num_workers, pin_memory=self.args.pin_memory,
+            dataset, batch_size=1, num_workers=self.args.dataloader_num_workers, pin_memory=self.args.pin_memory
         )
         self.dataset = dataset
         self.dataloader = dataloader
@@ -272,7 +363,6 @@ class SFTTrainer(Trainer):
             if parallel_backend.is_main_process:
                 if self.args.training_type == TrainingType.LORA:
                     state_dict = get_peft_model_state_dict(self.transformer, state_dict)
-                    # fmt: off
                     metadata = {
                         "r": self.args.rank,
                         "lora_alpha": self.args.lora_alpha,
@@ -280,7 +370,6 @@ class SFTTrainer(Trainer):
                         "target_modules": self.args.target_modules,
                     }
                     metadata = {"lora_config": json.dumps(metadata, indent=4)}
-                    # fmt: on
                     self.model_specification._save_lora_weights(
                         os.path.join(self.args.output_dir, "lora_weights", f"{self.state.train_state.step:06d}"),
                         state_dict,
@@ -331,46 +420,17 @@ class SFTTrainer(Trainer):
             "per-replica batch size": self.args.batch_size,
             "global batch size": global_batch_size,
             "gradient accumulation steps": self.args.gradient_accumulation_steps,
+            "multi_timestep_mode": getattr(self.args, "multi_timestep_mode", "none"),
+            "modality_timestamps": getattr(self.args, "modality_timestamps", "shared"),
+            "aux_loss_schedule": getattr(self.args, "aux_loss_schedule", "cosine_decay"),
+            "aux_loss_weight": getattr(self.args, "aux_loss_weight", 0.2),
+            "aux_dropout_prob": getattr(self.args, "aux_dropout_prob", 0.0),
         }
         logger.info(f"Training configuration: {json.dumps(info, indent=4)}")
-
-        resume_step = 0
 
         self.transformer.train()
         logger.info("Initializing data iterator...")
         data_iterator = iter(self.dataloader)
-
-        if resume_step > 0:
-            logger.info(f"Manual Resume: Fast-forwarding training state to step {resume_step}...")
-
-            train_state.step = resume_step
-            train_state.observed_data_samples = resume_step * self.args.batch_size * parallel_backend._dp_degree
-
-            logger.info("Aligning LR Scheduler state...")
-            for s in range(1, resume_step + 1):
-                if s % self.args.gradient_accumulation_steps == 0:
-                    try:
-                        self.lr_scheduler.step()
-                    except Exception as e:
-                        logger.warning(f"lr_scheduler.step() raised while aligning at step {s}: {e}")
-            samples_to_skip = resume_step * self.args.batch_size
-            logger.info(f"Dataset skipping first {samples_to_skip} samples per replica (Physically consuming iterator)...")
-            
-            skip_pbar = tqdm(
-                range(samples_to_skip), 
-                desc="Skipping data", 
-                disable=not parallel_backend.is_local_main_process,
-                unit="sample"
-            )
-            
-            try:
-                for _ in skip_pbar:
-                    next(data_iterator)
-            except StopIteration:
-                logger.error("Dataset exhausted while skipping samples! The resume step is larger than the dataset size.")
-                return
-            
-            logger.info("Data iterator successfully fast-forwarded.")
 
         progress_bar = tqdm(
             range(0, self.args.train_steps),
@@ -379,18 +439,11 @@ class SFTTrainer(Trainer):
             disable=not parallel_backend.is_local_main_process,
         )
 
-        # progress_bar = tqdm(
-        # range(0, self.args.train_steps),
-        # initial=train_state.step,
-        # desc=f"Training steps (Rank {parallel_backend.rank})", 
-        # disable=False, 
-        # )
-
-
-        generator = torch.Generator(device=device)
-        if self.args.seed is not None:
-            generator = generator.manual_seed(self.args.seed)
+        base_seed = self.args.seed if self.args.seed is not None else 0
+        generator = torch.Generator(device=device).manual_seed(base_seed + parallel_backend.rank)
         self.state.generator = generator
+        flow_generator = torch.Generator(device=device).manual_seed(base_seed + 10007 + parallel_backend.rank)
+        seg_generator = torch.Generator(device=device).manual_seed(base_seed + 10009 + parallel_backend.rank)
 
         scheduler_sigmas = utils.get_scheduler_sigmas(self.scheduler)
         scheduler_sigmas = (
@@ -424,164 +477,247 @@ class SFTTrainer(Trainer):
         )
         requires_gradient_step = True
         accumulated_loss = 0.0
-        if preprocessor.requires_data:
-            condition_iterator, latent_iterator = self._prepare_data(preprocessor, data_iterator)
-        self._validate(step=0, final_validation=False)
-        # while (
-        #     train_state.step < self.args.train_steps and train_state.observed_data_samples < self.args.max_data_samples
-        # ):
-        #     if preprocessor.requires_data:
-        #         condition_iterator, latent_iterator = self._prepare_data(preprocessor, data_iterator)
 
-        #     with self.tracker.timed("timing/batch_preparation"):
-        #         try:
-        #             # print(f"[Rank {parallel_backend.rank}] Step {train_state.step}: Requesting next data batch...", flush=True)
-        #             condition_item = next(condition_iterator)
-        #             latent_item = next(latent_iterator)
-        #             # print(f"[Rank {parallel_backend.rank}] Step {train_state.step}: Data loaded successfully!", flush=True)
-        #             sampler.consume(condition_item, latent_item)
-        #         except StopIteration:
-        #             if requires_gradient_step:
-        #                 self.optimizer.step()
-        #                 self.lr_scheduler.step()
-        #                 requires_gradient_step = False
-        #             logger.info("Data exhausted. Exiting training loop.")
-        #             break
-        #         if sampler.is_ready:
-        #             condition_batch, latent_batch = sampler.get_batch()
-        #             condition_model_conditions = self.model_specification.collate_conditions(condition_batch)
-        #             latent_model_conditions = self.model_specification.collate_latents(latent_batch)
-        #         else:
-        #             continue
+        while (
+            train_state.step < self.args.train_steps and train_state.observed_data_samples < self.args.max_data_samples
+        ):
+            if preprocessor.requires_data:
+                condition_iterator, latent_iterator = self._prepare_data(preprocessor, data_iterator)
 
+            with self.tracker.timed("timing/batch_preparation"):
+                try:
+                    condition_item = next(condition_iterator)
+                    latent_item = next(latent_iterator)
+                    sampler.consume(condition_item, latent_item)
+                except StopIteration:
+                    if requires_gradient_step:
+                        self.optimizer.step()
+                        self.lr_scheduler.step()
+                        requires_gradient_step = False
+                    logger.info("Data exhausted. Exiting training loop.")
+                    break
+                if sampler.is_ready:
+                    condition_batch, latent_batch = sampler.get_batch()
+                    condition_model_conditions = self.model_specification.collate_conditions(condition_batch)
+                    latent_model_conditions = self.model_specification.collate_latents(latent_batch)
+                else:
+                    continue
 
-        #     train_state.step += 1
-        #     train_state.observed_data_samples += self.args.batch_size * parallel_backend._dp_degree
+            train_state.step += 1
+            train_state.observed_data_samples += self.args.batch_size * parallel_backend._dp_degree
 
+            logger.debug(f"Starting training step ({train_state.step}/{self.args.train_steps})")
+            latent_model_conditions = utils.align_device_and_dtype(latent_model_conditions, device, dtype)
+            condition_model_conditions = utils.align_device_and_dtype(condition_model_conditions, device, dtype)
+            latent_model_conditions = utils.make_contiguous(latent_model_conditions)
+            condition_model_conditions = utils.make_contiguous(condition_model_conditions)
 
+            sigmas = utils.prepare_sigmas(
+                scheduler=self.scheduler,
+                sigmas=scheduler_sigmas,
+                batch_size=self.args.batch_size,
+                num_train_timesteps=self.scheduler.config.num_train_timesteps,
+                flow_weighting_scheme=self.args.flow_weighting_scheme,
+                flow_logit_mean=self.args.flow_logit_mean,
+                flow_logit_std=self.args.flow_logit_std,
+                flow_mode_scale=self.args.flow_mode_scale,
+                device=device,
+                generator=self.state.generator,
+            )
+            sigmas_flow = None
+            sigmas_seg = None
+            if getattr(self.args, "modality_timestamps", "shared") == "separate":
+                sigmas_flow = utils.prepare_sigmas(
+                    scheduler=self.scheduler,
+                    sigmas=scheduler_sigmas,
+                    batch_size=self.args.batch_size,
+                    num_train_timesteps=self.scheduler.config.num_train_timesteps,
+                    flow_weighting_scheme=self.args.flow_weighting_scheme,
+                    flow_logit_mean=self.args.flow_logit_mean,
+                    flow_logit_std=self.args.flow_logit_std,
+                    flow_mode_scale=self.args.flow_mode_scale,
+                    device=device,
+                    generator=flow_generator,
+                )
+                sigmas_seg = utils.prepare_sigmas(
+                    scheduler=self.scheduler,
+                    sigmas=scheduler_sigmas,
+                    batch_size=self.args.batch_size,
+                    num_train_timesteps=self.scheduler.config.num_train_timesteps,
+                    flow_weighting_scheme=self.args.flow_weighting_scheme,
+                    flow_logit_mean=self.args.flow_logit_mean,
+                    flow_logit_std=self.args.flow_logit_std,
+                    flow_mode_scale=self.args.flow_mode_scale,
+                    device=device,
+                    generator=seg_generator,
+                )
 
-        #     logger.debug(f"Starting training step ({train_state.step}/{self.args.train_steps})")
-        #     latent_model_conditions = utils.align_device_and_dtype(latent_model_conditions, device, dtype)
-        #     condition_model_conditions = utils.align_device_and_dtype(condition_model_conditions, device, dtype)
-        #     latent_model_conditions = utils.make_contiguous(latent_model_conditions)
-        #     condition_model_conditions = utils.make_contiguous(condition_model_conditions)
-        #     sigmas = utils.prepare_sigmas(
-        #         scheduler=self.scheduler,
-        #         sigmas=scheduler_sigmas,
-        #         batch_size=self.args.batch_size,
-        #         num_train_timesteps=self.scheduler.config.num_train_timesteps,
-        #         flow_weighting_scheme=self.args.flow_weighting_scheme,
-        #         flow_logit_mean=self.args.flow_logit_mean,
-        #         flow_logit_std=self.args.flow_logit_std,
-        #         flow_mode_scale=self.args.flow_mode_scale,
-        #         device=device,
-        #         generator=self.state.generator,
-        #     )
-        #     sigmas = utils.expand_tensor_dims(sigmas, latent_model_conditions["latents"].ndim)
-        #     with self.attention_provider_ctx(training=True):
-        #         with self.tracker.timed("timing/forward"):
-        #             pred_vae, target_vae,  pred_flow, target_flow, pred_seg, target_seg, sigmas = self.model_specification.forward(
-        #                 transformer=self.transformer,
-        #                 scheduler=self.scheduler,
-        #                 condition_model_conditions=condition_model_conditions,
-        #                 latent_model_conditions=latent_model_conditions,
-        #                 sigmas=sigmas,
-        #                 compute_posterior=compute_posterior,
-        #             )
-        #         timesteps = (sigmas * 1000.0).long()
-        #         weights = utils.prepare_loss_weights(
-        #             scheduler=self.scheduler,
-        #             alphas=scheduler_alphas[timesteps] if scheduler_alphas is not None else None,
-        #             sigmas=sigmas,
-        #             flow_weighting_scheme=self.args.flow_weighting_scheme,
-        #         )
-        #         weights_vae = utils.expand_tensor_dims(weights, pred_vae.ndim)
-        #         weights_flow = utils.expand_tensor_dims(weights, pred_flow.ndim)
-        #         weights_seg = utils.expand_tensor_dims(weights, pred_seg.ndim)
-        #         with self.tracker.timed("timing/backward"):
-        #             loss_vae = (weights_vae.float() * (pred_vae.float() - target_vae.float()).pow(2)).mean()
-        #             loss_flow = (weights_flow.float() * (pred_flow.float() - target_flow.float()).pow(2)).mean()
-        #             loss_seg = (weights_seg.float() * (pred_seg.float() - target_seg.float()).pow(2)).mean()
-        #             flow_weight = 0.2*0.5*(1+math.cos(train_state.step * math.pi / self.args.train_steps))
-        #             seg_weight = 0.2*0.5*(1+math.cos(train_state.step * math.pi / self.args.train_steps))
-        #             total_loss = loss_vae +  flow_weight * loss_flow + seg_weight * loss_seg
-        #             # logger.debug(f"Step {train_state.step}: loss_vae={loss_vae.item()}, loss_flow={loss_flow.item()}, total_loss={total_loss.item()}")
-        #             logs = {
-        #                 "train/loss_vae": loss_vae.detach().item(),
-        #                 "train/loss_flow": loss_flow.detach().item(),
-        #                 "train/total_loss": total_loss.detach().item(),
-        #                 "train/loss_seg": loss_seg.detach().item(),
-        #             }
+            sigmas = utils.expand_tensor_dims(sigmas, latent_model_conditions["latents"].ndim)
+            if sigmas_flow is not None:
+                sigmas_flow = utils.expand_tensor_dims(sigmas_flow, latent_model_conditions["latents"].ndim)
+            if sigmas_seg is not None:
+                sigmas_seg = utils.expand_tensor_dims(sigmas_seg, latent_model_conditions["latents"].ndim)
 
-        #             if self.args.gradient_accumulation_steps > 1:
-        #                 total_loss = total_loss / self.args.gradient_accumulation_steps
-                    
-        #             if self.args.gradient_checkpointing:
-        #                 if hasattr(self.transformer, "patch_embedding"):
-        #                     for param in self.transformer.patch_embedding.parameters():
-        #                         if param.requires_grad:
-        #                             total_loss += param.sum() * 0.0                        
-        #                 if hasattr(self.transformer, "proj_out"):
-        #                     for param in self.transformer.proj_out.parameters():
-        #                         if param.requires_grad:
-        #                             total_loss += param.sum() * 0.0
+            with self.attention_provider_ctx(training=True):
+                with self.tracker.timed("timing/forward"):
+                    fwd_outputs = self.model_specification.forward(
+                        transformer=self.transformer,
+                        scheduler=self.scheduler,
+                        condition_model_conditions=condition_model_conditions,
+                        latent_model_conditions=latent_model_conditions,
+                        sigmas=sigmas,
+                        sigmas_flow=sigmas_flow,
+                        sigmas_seg=sigmas_seg,
+                        generator=self.state.generator,
+                        compute_posterior=compute_posterior,
+                        return_aux_masks=True,
+                    )
+                    if len(fwd_outputs) == 9:
+                        (
+                            pred_vae,
+                            target_vae,
+                            pred_flow,
+                            target_flow,
+                            pred_seg,
+                            target_seg,
+                            sigmas,
+                            keep_flow_mask,
+                            keep_seg_mask,
+                        ) = fwd_outputs
+                    else:
+                        pred_vae, target_vae, pred_flow, target_flow, pred_seg, target_seg, sigmas = fwd_outputs
+                        keep_flow_mask = None
+                        keep_seg_mask = None
 
-        #             total_loss.backward()
-        #         accumulated_loss += total_loss.detach().item()
-        #         requires_gradient_step = True
-        #     model_parts = [self.transformer]
-        #     grad_norm = utils.torch._clip_grad_norm_while_handling_failing_dtensor_cases(
-        #         [p for m in model_parts for p in m.parameters()],
-        #         self.args.max_grad_norm,
-        #         foreach=True,
-        #         pp_mesh=parallel_backend.get_mesh()["pp"] if parallel_backend.pipeline_parallel_enabled else None,
-        #     )
-        #     if train_state.step % self.args.gradient_accumulation_steps == 0:
-        #         with self.tracker.timed("timing/optimizer_step"):
-        #             self.optimizer.step()
-        #             self.lr_scheduler.step()
-        #             self.optimizer.zero_grad()
-        #         if grad_norm is not None:
-        #             grad_norm = grad_norm if isinstance(grad_norm, float) else grad_norm.detach().item()
-        #         if (
-        #             parallel_backend.data_replication_enabled
-        #             or parallel_backend.data_sharding_enabled
-        #             or parallel_backend.context_parallel_enabled
-        #         ):
-        #             dp_cp_mesh = parallel_backend.get_mesh()["dp_cp"]
-        #             if grad_norm is not None:
-        #                 grad_norm = parallel.dist_mean(torch.tensor([grad_norm], device=device), dp_cp_mesh)
-        #             global_avg_loss, global_max_loss = (
-        #                 parallel.dist_mean(torch.tensor([accumulated_loss], device=device), dp_cp_mesh),
-        #                 parallel.dist_max(torch.tensor([accumulated_loss], device=device), dp_cp_mesh),
-        #             )
-        #         else:
-        #             global_avg_loss = global_max_loss = accumulated_loss
-        #         logs["train/global_avg_loss"] = global_avg_loss
-        #         logs["train/global_max_loss"] = global_max_loss
-        #         if grad_norm is not None:
-        #             logs["train/grad_norm"] = grad_norm
-        #         train_state.global_avg_losses.append(global_avg_loss)
-        #         train_state.global_max_losses.append(global_max_loss)
-        #         accumulated_loss = 0.0
-        #         requires_gradient_step = False
-        #     progress_bar.update(1)
-        #     progress_bar.set_postfix(logs)
-        #     if train_state.step % self.args.logging_steps == 0:
-        #         logs["train/observed_data_samples"] = train_state.observed_data_samples
-        #         parallel_backend.log(logs, step=train_state.step)
-        #         train_state.log_steps.append(train_state.step)
-        #     with self.tracker.timed("timing/checkpoint"):
-        #         self.checkpointer.save(
-        #             step=train_state.step, _device=device, _is_main_process=parallel_backend.is_main_process
-        #         )
-        #     if train_state.step % self.args.validation_steps == 0:
-        #         self._validate(step=train_state.step, final_validation=False)
+                def _per_modality_weights(_sigmas: torch.Tensor) -> torch.Tensor:
+                    _timesteps = (_sigmas * 1000.0).long()
+                    return utils.prepare_loss_weights(
+                        scheduler=self.scheduler,
+                        alphas=scheduler_alphas[_timesteps] if scheduler_alphas is not None else None,
+                        sigmas=_sigmas,
+                        flow_weighting_scheme=self.args.flow_weighting_scheme,
+                    )
+
+                weights_vae_raw = _per_modality_weights(sigmas)
+                weights_flow_raw = _per_modality_weights(sigmas_flow) if sigmas_flow is not None else weights_vae_raw
+                weights_seg_raw = _per_modality_weights(sigmas_seg) if sigmas_seg is not None else weights_vae_raw
+                weights_vae = utils.expand_tensor_dims(weights_vae_raw, pred_vae.ndim)
+                weights_flow = utils.expand_tensor_dims(weights_flow_raw, pred_flow.ndim)
+                weights_seg = utils.expand_tensor_dims(weights_seg_raw, pred_seg.ndim)
+
+                with self.tracker.timed("timing/backward"):
+                    loss_vae = (weights_vae.float() * (pred_vae.float() - target_vae.float()).pow(2)).mean()
+                    sq_flow = weights_flow.float() * (pred_flow.float() - target_flow.float()).pow(2)
+                    if keep_flow_mask is not None:
+                        keep_f = keep_flow_mask.float()
+                        loss_flow = (sq_flow * keep_f).mean() / keep_f.mean().clamp_min(1e-6)
+                    else:
+                        loss_flow = sq_flow.mean()
+
+                    sq_seg = weights_seg.float() * (pred_seg.float() - target_seg.float()).pow(2)
+                    if keep_seg_mask is not None:
+                        keep_s = keep_seg_mask.float()
+                        loss_seg = (sq_seg * keep_s).mean() / keep_s.mean().clamp_min(1e-6)
+                    else:
+                        loss_seg = sq_seg.mean()
+
+                    aux_w_base = float(getattr(self.args, "aux_loss_weight", 0.2))
+                    aux_schedule = getattr(self.args, "aux_loss_schedule", "cosine_decay")
+                    if aux_schedule == "constant":
+                        aux_w = aux_w_base
+                    elif aux_schedule == "linear_decay":
+                        aux_w = aux_w_base * max(0.0, 1.0 - train_state.step / self.args.train_steps)
+                    else:
+                        aux_w = aux_w_base * 0.5 * (1.0 + math.cos(train_state.step * math.pi / self.args.train_steps))
+                    flow_weight = aux_w
+                    seg_weight = aux_w
+                    total_loss = loss_vae + flow_weight * loss_flow + seg_weight * loss_seg
+
+                    logs = {
+                        "train/loss_vae": loss_vae.detach().item(),
+                        "train/loss_flow": loss_flow.detach().item(),
+                        "train/loss_seg": loss_seg.detach().item(),
+                        "train/aux_weight": aux_w,
+                        "train/total_loss": total_loss.detach().item(),
+                    }
+
+                    if self.args.gradient_accumulation_steps > 1:
+                        total_loss = total_loss / self.args.gradient_accumulation_steps
+
+                    if self.args.gradient_checkpointing:
+                        if hasattr(self.transformer, "patch_embedding"):
+                            for param in self.transformer.patch_embedding.parameters():
+                                if param.requires_grad:
+                                    total_loss += param.sum() * 0.0
+                        if hasattr(self.transformer, "proj_out"):
+                            for param in self.transformer.proj_out.parameters():
+                                if param.requires_grad:
+                                    total_loss += param.sum() * 0.0
+                        for _gc_mod in _wan_condition_embedder_timestamp_modules(self.transformer):
+                            for param in _gc_mod.parameters():
+                                if param.requires_grad:
+                                    total_loss += param.sum() * 0.0
+                        for _n, _p in self.transformer.named_parameters():
+                            if "scale_shift_table" in _n and _p.requires_grad:
+                                total_loss += _p.sum() * 0.0
+
+                    total_loss.backward()
+                accumulated_loss += total_loss.detach().item()
+                requires_gradient_step = True
+
+            model_parts = [self.transformer]
+            grad_norm = utils.torch._clip_grad_norm_while_handling_failing_dtensor_cases(
+                [p for m in model_parts for p in m.parameters()],
+                self.args.max_grad_norm,
+                foreach=True,
+                pp_mesh=parallel_backend.get_mesh()["pp"] if parallel_backend.pipeline_parallel_enabled else None,
+            )
+            if train_state.step % self.args.gradient_accumulation_steps == 0:
+                with self.tracker.timed("timing/optimizer_step"):
+                    self.optimizer.step()
+                    self.lr_scheduler.step()
+                    self.optimizer.zero_grad()
+                if grad_norm is not None:
+                    grad_norm = grad_norm if isinstance(grad_norm, float) else grad_norm.detach().item()
+                if (
+                    parallel_backend.data_replication_enabled
+                    or parallel_backend.data_sharding_enabled
+                    or parallel_backend.context_parallel_enabled
+                ):
+                    dp_cp_mesh = parallel_backend.get_mesh()["dp_cp"]
+                    if grad_norm is not None:
+                        grad_norm = parallel.dist_mean(torch.tensor([grad_norm], device=device), dp_cp_mesh)
+                    global_avg_loss, global_max_loss = (
+                        parallel.dist_mean(torch.tensor([accumulated_loss], device=device), dp_cp_mesh),
+                        parallel.dist_max(torch.tensor([accumulated_loss], device=device), dp_cp_mesh),
+                    )
+                else:
+                    global_avg_loss = global_max_loss = accumulated_loss
+                logs["train/global_avg_loss"] = global_avg_loss
+                logs["train/global_max_loss"] = global_max_loss
+                if grad_norm is not None:
+                    logs["train/grad_norm"] = grad_norm
+                train_state.global_avg_losses.append(global_avg_loss)
+                train_state.global_max_losses.append(global_max_loss)
+                accumulated_loss = 0.0
+                requires_gradient_step = False
+            progress_bar.update(1)
+            progress_bar.set_postfix(logs)
+            if train_state.step % self.args.logging_steps == 0:
+                logs["train/observed_data_samples"] = train_state.observed_data_samples
+                parallel_backend.log(logs, step=train_state.step)
+                train_state.log_steps.append(train_state.step)
+            with self.tracker.timed("timing/checkpoint"):
+                self.checkpointer.save(
+                    step=train_state.step, _device=device, _is_main_process=parallel_backend.is_main_process
+                )
+            if self.args.validation_steps > 0 and train_state.step % self.args.validation_steps == 0:
+                self._validate(step=train_state.step, final_validation=False)
+
         self.checkpointer.save(
             train_state.step, force=True, _device=device, _is_main_process=parallel_backend.is_main_process
         )
         parallel_backend.wait_for_everyone()
-        # self._validate(step=train_state.step, final_validation=True)
         self._delete_components()
         memory_statistics = utils.get_memory_statistics()
         logger.info(f"Memory after training end: {json.dumps(memory_statistics, indent=4)}")
@@ -620,59 +756,82 @@ class SFTTrainer(Trainer):
         logger.info(f"Memory before validation start: {json.dumps(memory_statistics, indent=4)}")
         seed = self.args.seed if self.args.seed is not None else 0
         generator = torch.Generator(device=parallel_backend.device).manual_seed(seed)
-        pipeline = self._init_pipeline(final_validation=final_validation)
+        pipeline_raw = self._init_pipeline(final_validation=final_validation)
 
-        pipeline = CustomWanPipeline(pipeline)
-        # lora_weights_path = os.path.join(self.args.output_dir, "lora_weights", "001000")
-        # logger.info(f"Loading LoRA and Custom weights from: {lora_weights_path}")
-        # pipeline.load_lora_weights(lora_weights_path)
-        # pipeline = pipeline.to(parallel_backend.device)
+        ag_bad_raw = (
+            getattr(self.args, "autoguidance_bad_lora_path", None)
+            or os.environ.get("WAN_AUTOGUIDANCE_BAD_LORA", "")
+            or ""
+        ).strip()
+        try:
+            ag_w_cli = getattr(self.args, "autoguidance_weight", 1.0)
+            ag_w_env = os.environ.get("WAN_AUTOGUIDANCE_WEIGHT", None)
+            ag_w = float(ag_w_env) if ag_w_env is not None else float(ag_w_cli)
+        except (TypeError, ValueError):
+            ag_w = 1.0
+
+        if (
+            ag_bad_raw
+            and abs(ag_w - 1.0) > 1e-6
+            and hasattr(self.model_specification, "build_autoguidance_bad_transformer_copy_from_reference")
+        ):
+            try:
+                bad_tf = self.model_specification.build_autoguidance_bad_transformer_copy_from_reference(
+                    self.transformer
+                )
+                bad_tf.to(parallel_backend.device)
+                wrapped = CustomWanPipeline(pipeline_raw, autoguidance_bad_transformer=bad_tf)
+                bad_mp = self._resolve_lora_weights_file(ag_bad_raw)
+                if bad_mp is not None:
+                    wrapped.load_lora_weights_into(bad_tf, bad_mp, adapter_name=AUTOGUIDANCE_BAD_ADAPTER_NAME)
+                    if hasattr(bad_tf, "set_adapter") and AUTOGUIDANCE_BAD_ADAPTER_NAME in getattr(
+                        bad_tf, "peft_config", {}
+                    ):
+                        bad_tf.set_adapter(AUTOGUIDANCE_BAD_ADAPTER_NAME)
+                    logger.info(
+                        "Validation Cross-step Auto-Guidance enabled: intermediate LoRA=%s (w=%s, gamma=%s).",
+                        bad_mp,
+                        ag_w,
+                        round(ag_w - 1.0, 4),
+                    )
+                    pipeline = wrapped
+                else:
+                    logger.warning(
+                        "Cross-step Auto-Guidance intermediate checkpoint not found (%s); autoguidance disabled.",
+                        ag_bad_raw,
+                    )
+                    pipeline = CustomWanPipeline(pipeline_raw)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to build autoguidance shadow transformer (%s); continuing without autoguidance.",
+                    exc,
+                    exc_info=True,
+                )
+                pipeline = CustomWanPipeline(pipeline_raw)
+        else:
+            pipeline = CustomWanPipeline(pipeline_raw)
+
         if final_validation and self.args.training_type == TrainingType.LORA:
-            lora_weights_path = os.path.join(self.args.output_dir, "lora_weights", f"{self.state.train_state.step:06d}")
-            # lora_weights_path = os.path.join(self.args.output_dir, "lora_weights", "001500")
+            lora_weights_path = os.path.join(
+                self.args.output_dir, "lora_weights", f"{self.state.train_state.step:06d}"
+            )
             logger.info(f"Final Validation: Loading LoRA and Custom weights from: {lora_weights_path}")
             pipeline.load_lora_weights(lora_weights_path)
+
+        default_val_save_dir = getattr(self.model_specification, "save_videos_dir", None) or os.path.join(
+            str(self.args.output_dir), "validation_videos", f"step_{step:06d}"
+        )
 
         self.transformer.eval()
         while True:
             validation_data = next(data_iterator, None)
             if validation_data is None:
                 break
+            if getattr(self.model_specification, "save_videos_dir", None) is None:
+                validation_data = {**validation_data, "save_videos_dir": default_val_save_dir}
             with self.attention_provider_ctx(training=False):
-                validation_artifacts = self.model_specification.validation(
-                    pipeline=pipeline, generator=generator, **validation_data
-                )
-            # PROMPT = validation_data["prompt"]
-            # if isinstance(PROMPT, list):
-            #     PROMPT = PROMPT[0]
-            # IMAGE = validation_data.get("image", None)
-            # VIDEO = validation_data.get("video", None)
-            # EXPORT_FPS = validation_data.get("export_fps", 16)
-            # prompt_filename = utils.string_to_filename(PROMPT)[:25]
-            # artifacts = {
-            #     "input_image": data.ImageArtifact(value=IMAGE),
-            #     "input_video": data.VideoArtifact(value=VIDEO),
-            # }
-            # for i, validation_artifact in enumerate(validation_artifacts):
-            #     if validation_artifact.value is None:
-            #         continue
-            #     artifacts.update({f"artifact_{i}": validation_artifact})
-            # for index, (key, artifact) in enumerate(list(artifacts.items())):
-            #     assert isinstance(artifact, (data.ImageArtifact, data.VideoArtifact))
-            #     if artifact.value is None:
-            #         continue
-            #     time_, rank, ext = int(time.time()), parallel_backend.rank, artifact.file_extension
-            #     filename = "validation-" if not final_validation else "final-"
-            #     filename += f"{step}-{rank}-{index}-{prompt_filename}-{time_}.{ext}"
-            #     output_filename = os.path.join(self.args.output_dir, filename)
+                self.model_specification.validation(pipeline=pipeline, generator=generator, **validation_data)
 
-            #     if  ext in ["mp4", "jpg", "jpeg", "png"]:#parallel_backend.is_main_process and
-            #         main_process_prompts_to_filenames[PROMPT] = filename
-            #         if ext == "mp4":
-            #             save_video_opencv(artifact.value, output_filename, fps=EXPORT_FPS)
-            #         elif ext in ["jpg", "jpeg", "png"]:
-            #             artifact.value.save(output_filename)
-                
         parallel_backend.wait_for_everyone()
         memory_statistics = utils.get_memory_statistics()
         logger.info(f"Memory after validation end: {json.dumps(memory_statistics, indent=4)}")
@@ -705,12 +864,9 @@ class SFTTrainer(Trainer):
                     args=self.args, repo_id=self.state.repo_id, videos=video_filenames, validation_prompts=prompts
                 )
         parallel_backend.wait_for_everyone()
-        if not final_validation:
+        if not final_validation and not self._is_eval_only:
             self._move_components_to_device()
             self.transformer.train()
-
-
-
 
     def _evaluate(self) -> None:
         raise NotImplementedError("Evaluation has not been implemented yet.")
@@ -731,8 +887,12 @@ class SFTTrainer(Trainer):
             device = self.state.parallel_backend.device
         if components is None:
             components = [
-                self.text_encoder, self.text_encoder_2, self.text_encoder_3,
-                self.image_encoder, self.transformer, self.vae,
+                self.text_encoder,
+                self.text_encoder_2,
+                self.text_encoder_3,
+                self.image_encoder,
+                self.transformer,
+                self.vae,
             ]
         components = utils.get_non_null_items(components)
         components = list(filter(lambda x: hasattr(x, "to"), components))
@@ -755,67 +915,71 @@ class SFTTrainer(Trainer):
         utils.synchronize_device()
 
     def _init_pipeline(self, final_validation: bool = False) -> DiffusionPipeline:
-            module_names = ["text_encoder", "text_encoder_2", "text_encoder_3", "image_encoder", "transformer", "vae"]
-            transformer_to_use = self.transformer
-            if hasattr(self.transformer, "module"):
-                transformer_to_use = self.transformer.module
+        module_names = ["text_encoder", "text_encoder_2", "text_encoder_3", "image_encoder", "transformer", "vae"]
 
-            if not final_validation:
-                logger.info("Initializing pipeline for intermediate validation (training=True).")
-                module_names.remove("transformer")
-                components_to_pass = {
-                    "tokenizer": getattr(self, "tokenizer", None),
-                    "tokenizer_2": getattr(self, "tokenizer_2", None),
-                    "tokenizer_3": getattr(self, "tokenizer_3", None),
-                    "text_encoder": getattr(self, "text_encoder", None),
-                    "text_encoder_2": getattr(self, "text_encoder_2", None),
-                    "text_encoder_3": getattr(self, "text_encoder_3", None),
-                    "image_encoder": getattr(self, "image_encoder", None),
-                    "image_processor": getattr(self, "image_processor", None),
-                    "transformer": getattr(self, "transformer", None),
-                    "vae": getattr(self, "vae", None),
-                    "scheduler": getattr(self, "scheduler", None), 
-                    "training": True,
-                }
-                
-                pipeline = self.model_specification.load_pipeline(
-                    **components_to_pass,
-                    enable_slicing=self.args.enable_slicing,
-                    enable_tiling=self.args.enable_tiling,
-                    enable_model_cpu_offload=self.args.enable_model_cpu_offload,
-                )
-            else:
-
-                self._delete_components()
-
+        if not final_validation:
+            logger.info("Initializing pipeline for validation.")
+            module_names.remove("transformer")
+            if getattr(self, "tokenizer", None) is None or getattr(self, "text_encoder", None) is None:
                 condition_models = self.model_specification.load_condition_models()
+                self._set_components(condition_models)
+            if getattr(self, "vae", None) is None:
                 latent_models = self.model_specification.load_latent_models()
-                diffusion_models = self.model_specification.load_diffusion_models()
+                self._set_components(latent_models)
+                utils._enable_vae_memory_optimizations(self.vae, self.args.enable_slicing, self.args.enable_tiling)
 
-                components_to_pass = {
-                    "tokenizer": condition_models.get("tokenizer"),
-                    "text_encoder": condition_models.get("text_encoder"),
-                    "vae": latent_models.get("vae"),
-                    "image_encoder": latent_models.get("image_encoder"),
-                    "image_processor": latent_models.get("image_processor"),
-                    "transformer": diffusion_models["transformer"], 
-                    "scheduler": diffusion_models["scheduler"],
-                    "training": False,
-                }
+            components_to_pass = {
+                "tokenizer": getattr(self, "tokenizer", None),
+                "tokenizer_2": getattr(self, "tokenizer_2", None),
+                "tokenizer_3": getattr(self, "tokenizer_3", None),
+                "text_encoder": getattr(self, "text_encoder", None),
+                "text_encoder_2": getattr(self, "text_encoder_2", None),
+                "text_encoder_3": getattr(self, "text_encoder_3", None),
+                "image_encoder": getattr(self, "image_encoder", None),
+                "image_processor": getattr(self, "image_processor", None),
+                "transformer": getattr(self, "transformer", None),
+                "vae": getattr(self, "vae", None),
+                "scheduler": getattr(self, "scheduler", None),
+                "training": True,
+            }
 
-                pipeline = self.model_specification.load_pipeline(
-                    **components_to_pass,
-                    enable_slicing=self.args.enable_slicing,
-                    enable_tiling=self.args.enable_tiling,
-                    enable_model_cpu_offload=self.args.enable_model_cpu_offload,
-                )
-                
-            components = {module_name: getattr(pipeline, module_name, None) for module_name in module_names}
-            self._set_components(components)
-            if not self.args.enable_model_cpu_offload:
-                self._move_components_to_device(list(components.values()))
-            self._maybe_torch_compile()
-            return pipeline
+            pipeline = self.model_specification.load_pipeline(
+                **components_to_pass,
+                enable_slicing=self.args.enable_slicing,
+                enable_tiling=self.args.enable_tiling,
+                enable_model_cpu_offload=self.args.enable_model_cpu_offload,
+            )
+        else:
+            self._delete_components()
+
+            condition_models = self.model_specification.load_condition_models()
+            latent_models = self.model_specification.load_latent_models()
+            diffusion_models = self.model_specification.load_diffusion_models()
+
+            components_to_pass = {
+                "tokenizer": condition_models.get("tokenizer"),
+                "text_encoder": condition_models.get("text_encoder"),
+                "vae": latent_models.get("vae"),
+                "image_encoder": latent_models.get("image_encoder"),
+                "image_processor": latent_models.get("image_processor"),
+                "transformer": diffusion_models["transformer"],
+                "scheduler": diffusion_models["scheduler"],
+                "training": False,
+            }
+
+            pipeline = self.model_specification.load_pipeline(
+                **components_to_pass,
+                enable_slicing=self.args.enable_slicing,
+                enable_tiling=self.args.enable_tiling,
+                enable_model_cpu_offload=self.args.enable_model_cpu_offload,
+            )
+
+        components = {module_name: getattr(pipeline, module_name, None) for module_name in module_names}
+        self._set_components(components)
+        if not self.args.enable_model_cpu_offload:
+            self._move_components_to_device(list(components.values()))
+        self._maybe_torch_compile()
+        return pipeline
 
     def _prepare_data(
         self,
@@ -824,7 +988,9 @@ class SFTTrainer(Trainer):
     ):
         if not self.args.enable_precomputation:
             if not self._are_condition_models_loaded:
-                logger.info("Precomputation disabled. Loading in-memory data loaders. All components will be loaded on GPUs.")
+                logger.info(
+                    "Precomputation disabled. Loading in-memory data loaders. All components will be loaded on GPUs."
+                )
                 condition_components = self.model_specification.load_condition_models()
                 latent_components = self.model_specification.load_latent_models()
                 all_components = {**condition_components, **latent_components}
@@ -836,10 +1002,19 @@ class SFTTrainer(Trainer):
                 condition_components = {k: v for k in self._condition_component_names if (v := getattr(self, k, None))}
                 latent_components = {k: v for k in self._latent_component_names if (v := getattr(self, k, None))}
             condition_iterator = preprocessor.consume(
-                "condition", components=condition_components, data_iterator=data_iterator, generator=self.state.generator, cache_samples=True
+                "condition",
+                components=condition_components,
+                data_iterator=data_iterator,
+                generator=self.state.generator,
+                cache_samples=True,
             )
             latent_iterator = preprocessor.consume(
-                "latent", components=latent_components, data_iterator=data_iterator, generator=self.state.generator, use_cached_samples=True, drop_samples=True
+                "latent",
+                components=latent_components,
+                data_iterator=data_iterator,
+                generator=self.state.generator,
+                use_cached_samples=True,
+                drop_samples=True,
             )
             self._are_condition_models_loaded = True
         else:
@@ -860,7 +1035,11 @@ class SFTTrainer(Trainer):
                 self._move_components_to_device(component_modules)
                 self._maybe_torch_compile()
             condition_iterator = consume_fn(
-                "condition", components=condition_components, data_iterator=data_iterator, generator=self.state.generator, cache_samples=True
+                "condition",
+                components=condition_components,
+                data_iterator=data_iterator,
+                generator=self.state.generator,
+                cache_samples=True,
             )
             self._delete_components(component_names)
             del condition_components, component_names, component_modules
@@ -874,7 +1053,12 @@ class SFTTrainer(Trainer):
                 self._move_components_to_device(component_modules)
                 self._maybe_torch_compile()
             latent_iterator = consume_fn(
-                "latent", components=latent_components, data_iterator=data_iterator, generator=self.state.generator, use_cached_samples=True, drop_samples=True
+                "latent",
+                components=latent_components,
+                data_iterator=data_iterator,
+                generator=self.state.generator,
+                use_cached_samples=True,
+                drop_samples=True,
             )
             self._delete_components(component_names)
             del latent_components, component_names, component_modules
@@ -901,11 +1085,27 @@ class SFTTrainer(Trainer):
         info.update({"diffusion_arguments": filtered_diffusion_args})
         return info
 
-    _all_component_names = ["tokenizer", "tokenizer_2", "tokenizer_3", "text_encoder", "text_encoder_2", "text_encoder_3", "image_encoder", "image_processor", "transformer", "unet", "vae", "scheduler"]
-    _condition_component_names = ["tokenizer", "tokenizer_2", "tokenizer_3", "text_encoder", "text_encoder_2", "text_encoder_3"]
+    _all_component_names = [
+        "tokenizer",
+        "tokenizer_2",
+        "tokenizer_3",
+        "text_encoder",
+        "text_encoder_2",
+        "text_encoder_3",
+        "image_encoder",
+        "image_processor",
+        "transformer",
+        "unet",
+        "vae",
+        "scheduler",
+    ]
+    _condition_component_names = [
+        "tokenizer",
+        "tokenizer_2",
+        "tokenizer_3",
+        "text_encoder",
+        "text_encoder_2",
+        "text_encoder_3",
+    ]
     _latent_component_names = ["image_encoder", "image_processor", "vae"]
     _diffusion_component_names = ["transformer", "unet", "scheduler"]
-
-
-
- 

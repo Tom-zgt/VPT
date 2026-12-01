@@ -50,8 +50,10 @@ class ModelSpecification:
         cache_dir: Optional[str] = None,
         condition_model_processors: List[ProcessorMixin] = None,
         latent_model_processors: List[ProcessorMixin] = None,
+        multi_timestep_mode: Optional[str] = None,
     ) -> None:
         self.pretrained_model_name_or_path = pretrained_model_name_or_path
+        self.multi_timestep_mode = multi_timestep_mode
         self.tokenizer_id = tokenizer_id
         self.tokenizer_2_id = tokenizer_2_id
         self.tokenizer_3_id = tokenizer_3_id

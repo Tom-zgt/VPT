@@ -134,8 +134,10 @@ clips; the flow / role latents are read from `data/latent_data/{flow_videos,seg_
 
 ## Training
 
-Fine-tune the VPT LoRA with `train.sh`. Role/flow (triple-discrete) timestep decoupling
-and auxiliary-loss annealing are enabled automatically once the flow/role latents exist.
+Fine-tune the VPT LoRA with `train.sh`. Modality-decoupled denoising
+(`--multi_timestep_mode triple_discrete --modality_timestamps separate`) and cosine
+auxiliary-loss annealing (`--aux_loss_schedule cosine_decay --aux_loss_weight 0.2`)
+are enabled by default in `train.sh`.
 
 ### Single node (all visible GPUs)
 
@@ -145,10 +147,13 @@ PRETRAINED_MODEL_PATH=Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
 bash examples/training/sft/wan/3dgs_dissolve/train.sh
 ```
 
-Defaults follow the paper's 1.3B setup: LoRA rank/alpha 32, per-GPU `batch_size 6`
-(global batch 48 on 8 GPUs), AdamW, `train_steps 2000` (the released LoRA is the
-step-2000 checkpoint), checkpoint every 1000 steps. Override via env vars, e.g.
-`TRAIN_STEPS=2000 BATCH_SIZE=6 LR=5e-5 RESUME=latest REPORT_TO=wandb`.
+Defaults match our 1.3B setup and released LoRA: LoRA rank/alpha 32, per-GPU `batch_size 6`
+(global batch 48 on 8 GPUs), AdamW (`lr=1e-5`, `lr_warmup_steps=400`, `weight_decay=0.2`),
+logit-normal flow weighting with scheduler `shift=5.0`, auxiliary dropout `p=0.1`
+(`AUX_DROPOUT_PROB=0.1`), `train_steps 2000` (the released LoRA is the step-2000 checkpoint),
+and checkpointing every 400 steps (producing both step `001600` for Cross-step Auto-Guidance
+and step `002000` as the final model). Override any knob via env vars, e.g.
+`TRAIN_STEPS=2000 BATCH_SIZE=6 LR=1e-5 LR_WARMUP_STEPS=400 WEIGHT_DECAY=0.2 REPORT_TO=wandb`.
 
 ### Multi-node (standard `torchrun`)
 
@@ -163,7 +168,7 @@ OUTPUT_DIR=./outputs/vpt_train \
 bash examples/training/sft/wan/3dgs_dissolve/train.sh
 ```
 
-Trained LoRA weights land in `${OUTPUT_DIR}/.../<step>/pytorch_lora_weights.safetensors`;
+Trained LoRA weights land in `${OUTPUT_DIR}/lora_weights/<step>/pytorch_lora_weights.safetensors`;
 pass that to `infer.sh` via `LORA_WEIGHTS_PATH`.
 
 ## Inference
@@ -201,10 +206,8 @@ Topology env vars (all optional; single-node defaults shown):
 
 ### Guidance modes
 
-- `WAN_VALIDATION_INNER_GUIDANCE=1` → chained (inner) CFG over text + flow + seg, controlled by
-`WAN_VALIDATION_{GUIDANCE,FLOW_GUIDANCE,SEG_GUIDANCE}_SCALE`. Setting
-`WAN_VALIDATION_FLOW_GUIDANCE_SCALE=0` and `WAN_VALIDATION_SEG_GUIDANCE_SCALE=0` keeps only
-the text CFG term inside the chained formulation (the setting used for the paper's VideoPhy numbers).
+- **Inner / Chained CFG**: `WAN_VALIDATION_INNER_GUIDANCE=1` enables chained CFG over text + flow + role/seg, controlled by `WAN_VALIDATION_{GUIDANCE,FLOW_GUIDANCE,SEG_GUIDANCE}_SCALE`. Setting `WAN_VALIDATION_FLOW_GUIDANCE_SCALE=0` and `WAN_VALIDATION_SEG_GUIDANCE_SCALE=0` keeps only the text CFG term.
+- **Cross-step Auto-Guidance** (Paper Sec. 3.5, Eq. 4): pass an intermediate training checkpoint (e.g. step `001600`) via `WAN_AUTOGUIDANCE_BAD_LORA=/path/to/lora_weights/001600/pytorch_lora_weights.safetensors` and set `WAN_AUTOGUIDANCE_WEIGHT=2.2` (where $w = 1 + \gamma$, so $\gamma = 1.2 \iff w = 2.2$).
 
 
 ### Benchmarks
